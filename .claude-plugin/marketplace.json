@@ -1,0 +1,14 @@
+{
+  "name": "nhz2-plugins",
+  "description": "Nathan Zimmerberg's Claude Code plugins",
+  "owner": {
+    "name": "Nathan Zimmerberg"
+  },
+  "plugins": [
+    {
+      "name": "julia-repl",
+      "source": "./",
+      "description": "Persistent Julia REPL sessions for AI agents, sandboxed with bubblewrap"
+    }
+  ]
+}

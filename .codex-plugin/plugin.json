@@ -1,0 +1,53 @@
+{
+  "name": "julia-repl",
+  "version": "0.3.1",
+  "description": "Persistent Julia REPL sessions for AI agents, sandboxed with bubblewrap",
+  "author": {
+    "name": "Nathan Zimmerberg"
+  },
+  "homepage": "https://github.com/nhz2/SandboxMCPRepl.jl",
+  "repository": "https://github.com/nhz2/SandboxMCPRepl.jl",
+  "license": "MIT",
+  "keywords": [
+    "julia",
+    "repl",
+    "mcp",
+    "sandbox"
+  ],
+  "mcpServers": {
+    "julia-repl": {
+      "command": "bash",
+      "args": [
+        "-c",
+        "set -- \"${CODEX_HOME:-$HOME/.codex}\"/plugins/cache/nhz2-plugins/julia-repl/0.3.1/sandbox-julia-mcp; [ -x \"$1\" ] || { echo \"julia-repl plugin: sandbox-julia-mcp not found in Codex plugin cache\" >&2; exit 1; }; exec \"$1\" ."
+      ],
+      "env_vars": [
+        "CODEX_HOME",
+        "SANDBOX_JULIA_MCP_JULIA",
+        "JULIA_NUM_THREADS",
+        "JULIA_CPU_TARGET"
+      ],
+      "startup_timeout_sec": 600,
+      "tool_timeout_sec": 259200
+    }
+  },
+  "interface": {
+    "displayName": "Julia REPL",
+    "shortDescription": "Run Julia in a persistent sandboxed REPL.",
+    "longDescription": "Give Codex a persistent Julia session with variables, definitions, and loaded packages preserved across tool calls. Sessions run in a bubblewrap sandbox with network access blocked and write access limited to the active project.",
+    "developerName": "Nathan Zimmerberg",
+    "category": "Developer Tools",
+    "capabilities": [
+      "Interactive",
+      "Read",
+      "Write"
+    ],
+    "websiteURL": "https://github.com/nhz2/SandboxMCPRepl.jl",
+    "defaultPrompt": [
+      "Use Julia to investigate this project.",
+      "Start a persistent Julia session for this workspace.",
+      "Use Julia to reproduce and diagnose this issue."
+    ],
+    "brandColor": "#9558B2"
+  }
+}
