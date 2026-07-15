@@ -22,6 +22,8 @@ Requires Julia ≥1.12 and bubblewrap (`bwrap`) for a sandbox.
 
 This repo is a Claude Code plugin that runs the MCP server in a [bubblewrap](https://github.com/containers/bubblewrap) sandbox with network access blocked and read-write file access limited to the project directory. Requires `julia` on PATH and `bwrap`.
 
+GPU packages like CUDA.jl can work inside the sandbox: the launcher binds the NVIDIA device nodes (`/dev/nvidia*`, and `/dev/dxg` on WSL2) into the sandbox when present. Note this is a deliberate hole in the isolation — the agent gets direct, unsandboxed access to the GPU devices and driver.
+
 ```text
 /plugin marketplace add nhz2/SandboxMCPRepl.jl
 /plugin install julia-repl@nhz2-plugins
@@ -33,26 +35,16 @@ The launcher can be configured with environment variables, for example via the `
 
 - `SANDBOX_JULIA_MCP_JULIA` — Julia executable to use (default: `julia` from PATH).
 
-### Manual installation
+### Codex plugin
 
-Install a release of this package into `~/packages/SandboxMCPRepl.jl`:
+This repo is also a Codex plugin. It uses the same bubblewrap launcher as the Claude Code plugin — including the GPU passthrough and its isolation caveat described above — and requires `julia` on PATH and `bwrap`.
 
 ```sh
-mkdir -p ~/packages/SandboxMCPRepl.jl
-curl --location --output ~/packages/SandboxMCPRepl.jl/SandboxMCPRepl.jl-0.3.0.tar.gz https://github.com/nhz2/SandboxMCPRepl.jl/archive/refs/tags/v0.3.0.tar.gz
-tar xzf ~/packages/SandboxMCPRepl.jl/SandboxMCPRepl.jl-0.3.0.tar.gz -C ~/packages/SandboxMCPRepl.jl
-julia --project=~/packages/SandboxMCPRepl.jl/SandboxMCPRepl.jl-0.3.0 -e "using Pkg; Pkg.instantiate()"
+codex plugin marketplace add nhz2/SandboxMCPRepl.jl
+codex plugin add julia-repl@nhz2-plugins
 ```
 
-## Configuration
-
-You will want to set up the MCP server for each workspace to take advantage of the sandboxing.
-
-In VS Code this requires a `.vscode/mcp.json` file.
-In Cursor it is a `.cursor/mcp.json` with the same format as VS Code.
-
-Claude Code uses a different format, but it can convert from VS Code if you ask it nicely.
-
+Start a new Codex thread after installing the plugin so the Julia MCP tools are loaded.
 
 ### Server CLI arguments
 

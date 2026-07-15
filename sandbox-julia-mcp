@@ -37,15 +37,17 @@ julia_root=$(dirname -- "$(dirname -- "$julia_bin")")
 # Instantiate the server project outside the sandbox so the network is
 # available. Redirect stdout to stderr to keep the MCP stdio channel clean.
 "$julia_bin" "--project=$project" --startup-file=no \
-  -e 'using Pkg; Pkg.instantiate()' 1>&2
+  -e 'using Pkg; Pkg.instantiate(); Pkg.precompile()' 1>&2
 
 # GPU passthrough for CUDA.jl: device nodes must exist before bwrap starts,
 # since the setuid nvidia-modprobe helper cannot run inside the user namespace.
 if command -v nvidia-modprobe >/dev/null 2>&1; then
   nvidia-modprobe -u -c 0 >/dev/null 2>&1 || true
 fi
+# /dev/dxg is the GPU device on WSL2; its driver libraries in /usr/lib/wsl
+# come along with the recursive --ro-bind of /usr.
 gpu_binds=()
-for dev in /dev/nvidiactl /dev/nvidia-uvm /dev/nvidia-uvm-tools /dev/nvidia[0-9]*; do
+for dev in /dev/nvidiactl /dev/nvidia-uvm /dev/nvidia-uvm-tools /dev/nvidia-caps /dev/nvidia[0-9]* /dev/dxg; do
   [ -e "$dev" ] && gpu_binds+=(--dev-bind "$dev" "$dev")
 done
 

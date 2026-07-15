@@ -1,0 +1,20 @@
+{
+  "name": "nhz2-plugins",
+  "interface": {
+    "displayName": "Nathan Zimmerberg's Plugins"
+  },
+  "plugins": [
+    {
+      "name": "julia-repl",
+      "source": {
+        "source": "local",
+        "path": "./"
+      },
+      "policy": {
+        "installation": "AVAILABLE",
+        "authentication": "ON_INSTALL"
+      },
+      "category": "Developer Tools"
+    }
+  ]
+}
