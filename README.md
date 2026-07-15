@@ -18,6 +18,23 @@ Requires Julia ≥1.12 and bubblewrap (`bwrap`) for a sandbox.
 
 ## Installation
 
+### Claude Code plugin
+
+This repo is a Claude Code plugin that runs the MCP server in a [bubblewrap](https://github.com/containers/bubblewrap) sandbox with network access blocked and read-write file access limited to the project directory. Requires `julia` on PATH and `bwrap`.
+
+```text
+/plugin marketplace add nhz2/SandboxMCPRepl.jl
+/plugin install julia-repl@nhz2-plugins
+```
+
+The sandbox creates `agent-depot` and `agent-logs` directories in the project directory; you may want to add them to `.gitignore`.
+
+The launcher can be configured with environment variables, for example via the `"env"` key of `~/.claude/settings.json` or a project's `.claude/settings.json`:
+
+- `SANDBOX_JULIA_MCP_JULIA` — Julia executable to use (default: `julia` from PATH).
+
+### Manual installation
+
 Install a release of this package into `~/packages/SandboxMCPRepl.jl`:
 
 ```sh
@@ -36,61 +53,6 @@ In Cursor it is a `.cursor/mcp.json` with the same format as VS Code.
 
 Claude Code uses a different format, but it can convert from VS Code if you ask it nicely.
 
-### VS Code
-
-#### Using a [bubblewrap](https://github.com/containers/bubblewrap) sandbox to block network access
-
-This assumes you have julia symlinks available in `~/.local/bin` and packages in `~/packages/julias` as is the default for https://github.com/abelsiqueira/jill
-
-Julia installed with juliaup currently will not work with `bwrap` see: https://github.com/JuliaLang/juliaup/issues/1204
-
-In this example `agent-depot` and `agent-logs` directories are created in the workspace. This allows the Julia depot at `~/.julia` to be read only. `agent-logs` is used to store logs of the code and outputs for each persistent session.
-
-Add to your project's `.vscode/mcp.json`:
-
-```json
-{
-    "servers": {
-        "sandbox-julia": {
-            "type": "stdio",
-            "command": "bwrap",
-            "args": [
-                "--ro-bind", "/usr", "/usr",
-                "--ro-bind", "/etc", "/etc",
-                "--dir", "/tmp",
-                "--dir", "/var",
-                "--symlink", "../tmp", "var/tmp",
-                "--proc", "/proc",
-                "--dev", "/dev",
-                "--symlink", "usr/lib", "/lib",
-                "--symlink", "usr/lib64", "/lib64",
-                "--symlink", "usr/bin", "/bin",
-                "--symlink", "usr/sbin", "/sbin",
-                "--ro-bind", "${userHome}/.julia", "${userHome}/.julia",
-                "--ro-bind-try", "${userHome}/bin", "${userHome}/bin",
-                "--ro-bind-try", "${userHome}/.local/bin", "${userHome}/.local/bin",
-                "--ro-bind-try", "${userHome}/packages", "${userHome}/packages",
-                "--bind", "${workspaceFolder}", "${workspaceFolder}",
-                "--chdir", "${workspaceFolder}",
-                "--unshare-all",
-                "--die-with-parent",
-                "--new-session",
-                "--setenv", "JULIA_DEPOT_PATH", "${workspaceFolder}/agent-depot:${userHome}/.julia:",
-                "--setenv", "JULIA_PKG_OFFLINE", "true",
-                "julia",
-                "--project=${userHome}/packages/SandboxMCPRepl.jl/SandboxMCPRepl.jl-0.3.0",
-                "--startup-file=no",
-                "--module=SandboxMCPRepl",
-                "--log-dir=agent-logs",
-                "--",
-                "julia",
-                "--startup-file=no",
-                "--threads=4"
-            ]
-        }
-    }
-}
-```
 
 ### Server CLI arguments
 

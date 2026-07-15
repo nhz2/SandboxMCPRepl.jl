@@ -222,6 +222,7 @@ function create_mcp_server()
                 Persistent REPL session with state preserved between calls.
                 Each env_path gets its own session, started lazily.
                 Omit env_path for a temporary one-shot session.
+                Use `@doc` to read docstrings, e.g. `@doc sort`.
                 """,
                 return_type = MCP.TextContent,
                 parameters = [
