@@ -7,7 +7,7 @@
   "repository": "https://github.com/nhz2/SandboxMCPRepl.jl",
   "license": "MIT",
   "mcpServers": {
-    "sandbox-julia": {
+    "julia-repl": {
       "command": "${CLAUDE_PLUGIN_ROOT}/sandbox-julia-mcp",
       "args": ["${CLAUDE_PROJECT_DIR}"]
     }

@@ -6,6 +6,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## Unreleased
 
+## [v0.3.2](https://github.com/nhz2/SandboxMCPRepl.jl/tree/v0.3.2) - 2026-09-07
+
+- Updated to ModelContextProtocol v0.7
+- Fixed the MCP server exiting immediately after startup under Codex.
+- Renamed the Claude Code MCP server from `sandbox-julia` to `julia-repl` to match Codex. Permission rules referring to the old tool names need updating.
+
 ## [v0.3.1](https://github.com/nhz2/SandboxMCPRepl.jl/tree/v0.3.1) - 2026-07-15
 
 - Add codex and claude code plugins with CUDA passthrough.

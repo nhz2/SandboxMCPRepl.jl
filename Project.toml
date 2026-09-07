@@ -1,6 +1,6 @@
 name = "SandboxMCPRepl"
 uuid = "a01f8ab4-3772-46a4-8f25-b289fd6fcd4a"
-version = "0.3.1"
+version = "0.3.2"
 authors = ["Nathan Zimmerberg <nzimmerberg@gmail.com>"]
 
 [workspace]
@@ -12,5 +12,5 @@ ModelContextProtocol = "c58f755f-f2a7-4f48-bf29-4e9659b78499"
 Random = "9a3f8284-a2c9-5f02-9a11-845980a1fd5c"
 
 [compat]
-ModelContextProtocol = "0.4"
+ModelContextProtocol = "0.7"
 julia = "1.12"
