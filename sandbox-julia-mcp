@@ -51,7 +51,11 @@ for dev in /dev/nvidiactl /dev/nvidia-uvm /dev/nvidia-uvm-tools /dev/nvidia-caps
   [ -e "$dev" ] && gpu_binds+=(--dev-bind "$dev" "$dev")
 done
 
-exec bwrap \
+# Do not `exec` this: `--die-with-parent` is prctl(PR_SET_PDEATHSIG), which the
+# kernel delivers when the parent *thread* exits, not when the parent process
+# exits. Keeping this shell in between gives the sandbox a single-threaded
+# parent whose death really does mean the client is gone.
+bwrap \
   --ro-bind /usr /usr \
   --ro-bind /etc /etc \
   --dir /tmp \

@@ -1,6 +1,6 @@
 {
   "name": "julia-repl",
-  "version": "0.3.1",
+  "version": "0.3.2",
   "description": "Persistent Julia REPL sessions for AI agents, sandboxed with bubblewrap",
   "author": {
     "name": "Nathan Zimmerberg"
@@ -19,7 +19,7 @@
       "command": "bash",
       "args": [
         "-c",
-        "set -- \"${CODEX_HOME:-$HOME/.codex}\"/plugins/cache/nhz2-plugins/julia-repl/0.3.1/sandbox-julia-mcp; [ -x \"$1\" ] || { echo \"julia-repl plugin: sandbox-julia-mcp not found in Codex plugin cache\" >&2; exit 1; }; exec \"$1\" ."
+        "set -- \"${CODEX_HOME:-$HOME/.codex}\"/plugins/cache/nhz2-plugins/julia-repl/0.3.2/sandbox-julia-mcp; [ -x \"$1\" ] || { echo \"julia-repl plugin: sandbox-julia-mcp not found in Codex plugin cache\" >&2; exit 1; }; exec \"$1\" ."
       ],
       "env_vars": [
         "CODEX_HOME",
