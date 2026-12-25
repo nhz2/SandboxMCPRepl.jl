@@ -1,8 +1,6 @@
 module SandboxMCPRepl
 using Random: RandomDevice
-using ModelContextProtocol: ModelContextProtocol
 using Dates: Dates
-const MCP = ModelContextProtocol
 
 struct HelpRequested <: Exception end
 struct VersionRequested <: Exception end
@@ -12,8 +10,11 @@ const MAX_READ_PACKET_SIZE = 2^23
 const DEFAULT_OUT_LIMIT = 20000
 const THIS_PACKAGE_VERSION::String = string(pkgversion(@__MODULE__))
 
+include("MCP.jl")
 include("session.jl")
 
+# The MCP server may call several tool handlers at once. Each handler holds this lock for
+# its whole call, so only one tool call runs at a time, even across different sessions.
 const SERVER_LOCK = ReentrantLock()
 const SESSIONS = Dict{String, JuliaSession}()
 const SESSION_LOGS = Dict{String, String}()
@@ -22,17 +23,14 @@ const LOG_DIR = Ref("")
 const JULIA_CMD = String[]
 const OUT_LIMIT = Ref(0)
 
-function julia_eval_handler(params)::Union{String, MCP.CallToolResult}
+function julia_eval_handler(params)::Union{String, MCP.ToolResult}
     lock(SERVER_LOCK) do
         deadline = time_ns() + round(UInt64, params["timeout"]*1E9)
         env_path = params["env_path"]
         abs_env_path = abspath(env_path)
         is_temp = isempty(env_path)
         if !is_temp && !isdir(abs_env_path)
-            return MCP.CallToolResult(
-                content = [Dict{String,Any}("type" => "text", "text" => "Error: env_path directory does not exist: $(repr(abs_env_path))")],
-                is_error = true
-            )
+            return MCP.ToolResult("Error: env_path directory does not exist: $(repr(abs_env_path))", true)
         end
         session = if is_temp
             JuliaSession(; use_revise=false, worker_env=WORKER_ENV, julia_cmd=JULIA_CMD)
@@ -65,10 +63,7 @@ function julia_eval_handler(params)::Union{String, MCP.CallToolResult}
             r
         catch e
             clean_up_session!(session)
-            MCP.CallToolResult(
-                content = [Dict{String,Any}("type" => "text", "text" => repr(e))],
-                is_error = true
-            )
+            MCP.ToolResult(repr(e), true)
         finally
             if is_temp
                 clean_up_session!(session)
@@ -210,11 +205,11 @@ Create and return the MCP server with all tool definitions.
 Based on prompts from https://github.com/aplavin/julia-mcp
 """
 function create_mcp_server()
-    MCP.mcp_server(
+    MCP.Server(
         name = "SandboxMCPRepl.jl",
         version = THIS_PACKAGE_VERSION,
         tools = [
-            MCP.MCPTool(
+            MCP.Tool(
                 name = "julia_eval",
                 description = """
                 ALWAYS use this tool to run Julia code. NEVER run julia via command line.
@@ -224,7 +219,6 @@ function create_mcp_server()
                 Omit env_path for a temporary one-shot session.
                 Use `@doc` to read docstrings, e.g. `@doc sort`.
                 """,
-                return_type = MCP.TextContent,
                 parameters = [
                     MCP.ToolParameter(
                         name = "code",
@@ -247,7 +241,7 @@ function create_mcp_server()
                 ],
                 handler = julia_eval_handler
             ),
-            MCP.MCPTool(
+            MCP.Tool(
                 name = "julia_restart",
                 description = """
                 Restart a Julia session, clearing session state.
@@ -257,7 +251,6 @@ function create_mcp_server()
                 Only restart as a last resort when the session is truly broken, or code changes that Revise cannot fix.
                 Do NOT restart just because source files were edited between script or test runs — Revise picks up those changes automatically.
                 """,
-                return_type = MCP.TextContent,
                 parameters = [
                     MCP.ToolParameter(
                         name = "env_path",
@@ -268,12 +261,11 @@ function create_mcp_server()
                 ],
                 handler = julia_restart_handler
             ),
-            MCP.MCPTool(
+            MCP.Tool(
                 name = "julia_list_sessions",
                 description = """
                 List all active Julia sessions and their environments.
                 """,
-                return_type = MCP.TextContent,
                 handler = julia_list_sessions_handler
             ),
         ]
@@ -298,7 +290,7 @@ function @main(args::Vector{String})
         exit(1)
     end
     server = create_mcp_server()
-    MCP.start!(server)
+    MCP.serve_stdio(server)
     return
 end
 

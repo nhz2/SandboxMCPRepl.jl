@@ -631,7 +631,7 @@ end
             result = handler_eval("1+1"; env_path=bad_path)
             @test !(result isa String)
             @test result.is_error
-            @test result.content == [Dict{String,Any}("type" => "text", "text" => "Error: env_path directory does not exist: $(repr(abspath(bad_path)))")]
+            @test result.text == "Error: env_path directory does not exist: $(repr(abspath(bad_path)))"
 
             cleanup_handler_sessions!()
         end
@@ -688,6 +688,213 @@ end
         cleanup_handler_sessions!()
         cd(orig_dir)
     end
+end
+
+@testset "MCP" begin
+    MCP = SandboxMCPRepl.MCP
+    JSON = MCP.JSON
+    server = MCP.Server(;
+        name = "test",
+        version = "1.2.3",
+        tools = [
+            MCP.Tool(
+                name = "echo",
+                description = "Echo",
+                parameters = [
+                    MCP.ToolParameter(name="text", type="string", description="Text", required=true),
+                    MCP.ToolParameter(name="n", type="number", description="Repeats", default=2.0),
+                ],
+                handler = p -> p["text"]^Int(p["n"]),
+            ),
+            MCP.Tool(name="throws", description="Throws", handler = p -> error("oops")),
+            MCP.Tool(
+                name = "fails",
+                description = "Fails",
+                handler = p -> MCP.ToolResult("bad", true),
+            ),
+        ]
+    )
+    send(message) = MCP.respond(server, message)
+    function request_message(id, method, params=nothing)
+        message = Dict{String,Any}("jsonrpc" => "2.0", "id" => id, "method" => method)
+        isnothing(params) || (message["params"] = params)
+        JSON.json(message)
+    end
+    call_message(id, name, arguments) =
+        request_message(id, "tools/call", Dict("name" => name, "arguments" => arguments))
+    function request(method, params=nothing; id=1)
+        r = send(request_message(id, method, params))
+        @test !contains(r, '\n')
+        r = JSON.parse(r)
+        @test r["jsonrpc"] == "2.0"
+        @test r["id"] == id
+        r
+    end
+    call(name, arguments) = request("tools/call", Dict("name" => name, "arguments" => arguments))
+    # Returns `(is_error, text)`
+    tool_result(r) = (r["result"]["isError"], only(r["result"]["content"])["text"])
+
+    @testset "initialize" begin
+        for version in MCP.PROTOCOL_VERSIONS
+            @test request("initialize", Dict("protocolVersion" => version))["result"]["protocolVersion"] == version
+        end
+        r = request("initialize", Dict("protocolVersion" => "2099-01-01"))["result"]
+        @test r["protocolVersion"] == first(MCP.PROTOCOL_VERSIONS)
+        @test r["serverInfo"] == Dict("name" => "test", "version" => "1.2.3")
+        @test r["capabilities"] == Dict("tools" => Dict())
+    end
+
+    @testset "requests" begin
+        @test request("ping"; id="string-id")["result"] == Dict()
+        tools = request("tools/list")["result"]["tools"]
+        @test [t["name"] for t in tools] == ["echo", "throws", "fails"]
+        @test tools[1]["inputSchema"] == Dict(
+            "type" => "object",
+            "properties" => Dict(
+                "text" => Dict("type" => "string", "description" => "Text"),
+                "n" => Dict("type" => "number", "description" => "Repeats", "default" => 2.0),
+            ),
+            "required" => ["text"],
+        )
+        # Extra schema keywords are sent to the client
+        tool = MCP.Tool(name="t", description="", handler=identity, parameters=[
+            MCP.ToolParameter(name="mode", type="string", description="Mode", default="a", schema=Dict("enum" => ["a", "b"])),
+            MCP.ToolParameter(name="vars", type="object", description="Vars", schema=Dict("additionalProperties" => Dict("type" => "string"))),
+        ])
+        @test JSON.parse(JSON.json(MCP.input_schema(tool))) == Dict(
+            "type" => "object",
+            "properties" => Dict(
+                "mode" => Dict("type" => "string", "description" => "Mode", "default" => "a", "enum" => ["a", "b"]),
+                "vars" => Dict("type" => "object", "description" => "Vars", "additionalProperties" => Dict("type" => "string")),
+            ),
+            "required" => [],
+        )
+        @test tool_result(call("echo", Dict("text" => "ab"))) == (false, "abab")
+        @test tool_result(call("echo", Dict("text" => "∀\n\0\e[31m\"", "n" => 1))) == (false, "∀\n\0\e[31m\"")
+        @test tool_result(call("fails", Dict())) == (true, "bad")
+        @test tool_result(call("throws", Dict())) == (true, "Error: oops")
+        @test tool_result(call("echo", Dict())) == (true, "Error: missing required argument: text")
+        # The request doesn't need to have arguments
+        @test tool_result(request("tools/call", Dict("name" => "fails"))) == (true, "bad")
+    end
+
+    @testset "errors" begin
+        code(r) = r["error"]["code"]
+        @test code(request("nope")) == MCP.METHOD_NOT_FOUND
+        @test code(request("ping", [1])) == MCP.INVALID_PARAMS
+        @test code(call("nope", Dict())) == MCP.INVALID_PARAMS
+        @test code(call("echo", [1])) == MCP.INVALID_PARAMS
+        for (message, expected) in (
+                "{" => MCP.PARSE_ERROR,
+                "\xff" => MCP.PARSE_ERROR,
+                "1" => MCP.INVALID_REQUEST,
+                "[]" => MCP.INVALID_REQUEST,
+                """{"id":1,"method":"ping"}""" => MCP.INVALID_REQUEST,
+                """{"jsonrpc":"2.0","id":null,"method":"ping"}""" => MCP.INVALID_REQUEST,
+                """{"jsonrpc":"2.0","id":1,"method":2}""" => MCP.INVALID_REQUEST,
+            )
+            r = JSON.parse(send(message))
+            @test code(r) == expected
+            @test isnothing(r["id"])
+        end
+    end
+
+    @testset "no response" begin
+        @test isnothing(send("""{"jsonrpc":"2.0","method":"notifications/initialized"}"""))
+        @test isnothing(send("""{"jsonrpc":"2.0","id":1,"result":{}}"""))
+    end
+
+    @testset "serve" begin
+        input = IOBuffer("""
+            {"jsonrpc":"2.0","id":1,"method":"ping"}\r
+
+            {"jsonrpc":"2.0","method":"notifications/initialized"}
+            not json
+            {"jsonrpc":"2.0","id":2,"method":"ping"}""")
+        output = IOBuffer()
+        MCP.serve(server, input, output)
+        # Responses can be in any order
+        @test Set(JSON.parse(l)["id"] for l in eachline(seekstart(output))) == Set([1, nothing, 2])
+    end
+
+    @testset "requests in flight" begin
+        gates = Dict(name => Channel{String}(1) for name in ("a", "b"))
+        gated = MCP.Server(; name="", version="", tools=[
+            MCP.Tool(name="wait", description="", handler = p -> take!(gates[p["gate"]])),
+        ])
+        input, output = Base.BufferStream(), Base.BufferStream()
+        task = Threads.@spawn MCP.serve(gated, input, output)
+        next() = JSON.parse(readline(output))
+
+        # Start two calls that wait, then check that a ping is still answered
+        println(input, call_message(1, "wait", Dict("gate" => "a")))
+        println(input, call_message(2, "wait", Dict("gate" => "b")))
+        println(input, request_message(3, "ping"))
+        @test next()["id"] == 3
+        # The second call can finish before the first
+        put!(gates["b"], "from b")
+        r = next()
+        @test r["id"] == 2
+        @test tool_result(r) == (false, "from b")
+
+        # After the input is closed, the server waits for the first call to finish
+        close(input)
+        @test timedwait(() -> istaskdone(task), 0.2) === :timed_out
+        put!(gates["a"], "from a")
+        @test next()["id"] == 1
+        @test timedwait(() -> istaskdone(task), 10.0) === :ok
+        @test !istaskfailed(task)
+    end
+
+    @testset "many requests at once" begin
+        n = 200
+        many = MCP.Server(; name="", version="", tools=[
+            MCP.Tool(name="echo", description="", handler = p -> (sleep(0.01*rand()); "x"^10_000 * string(p["i"]))),
+        ])
+        input = IOBuffer(join((call_message(i, "echo", Dict("i" => i)) for i in 1:n), "\n"))
+        output = IOBuffer()
+        MCP.serve(many, input, output)
+        rs = JSON.parse.(readlines(seekstart(output)))
+        # Each call gets its own response
+        @test sort([r["id"] for r in rs]) == 1:n
+        @test all(r -> tool_result(r) == (false, "x"^10_000 * string(r["id"])), rs)
+    end
+
+    @testset "closed output" begin
+        # If the client stops reading, `serve` throws instead of carrying on
+        closed = Base.BufferStream()
+        close(closed)
+        @test_throws Exception MCP.serve(server, IOBuffer(request_message(1, "ping") * "\n" * request_message(2, "ping")), closed)
+    end
+end
+
+@testset "stdio server" begin
+    JSON = SandboxMCPRepl.MCP.JSON
+    messages = [
+        Dict("jsonrpc" => "2.0", "id" => 1, "method" => "initialize", "params" => Dict("protocolVersion" => "2025-06-18")),
+        Dict("jsonrpc" => "2.0", "method" => "notifications/initialized"),
+        Dict("jsonrpc" => "2.0", "id" => 2, "method" => "tools/list"),
+        Dict("jsonrpc" => "2.0", "id" => 3, "method" => "tools/call", "params" => Dict("name" => "julia_eval", "arguments" => Dict("code" => "1+1"))),
+    ]
+    input = IOBuffer(join(JSON.json.(messages), "\n"))
+    server = `$(Base.julia_cmd()) --color=yes --project=$(pkgdir(SandboxMCPRepl)) --startup-file=no --module=SandboxMCPRepl`
+    responses = JSON.parse.(readlines(pipeline(server; stdin=input)))
+    sort!(responses; by = r -> r["id"]) # Responses can be in any order
+    @test [r["id"] for r in responses] == [1, 2, 3]
+    @test responses[1]["result"]["serverInfo"]["version"] == THIS_PACKAGE_VERSION
+    @test [t["name"] for t in responses[2]["result"]["tools"]] == ["julia_eval", "julia_restart", "julia_list_sessions"]
+    @test responses[3]["result"]["content"][1]["text"] == "2"
+
+    # Text printed by a tool or a subprocess must not end up in the output
+    script = """
+        using SandboxMCPRepl.MCP
+        tool = MCP.Tool(name="noisy", description="", handler = p -> (println("noise"); run(`\$(Base.julia_cmd()) --version`); "ok"))
+        MCP.serve_stdio(MCP.Server(name="", version="", tools=[tool]))
+        """
+    message = Dict("jsonrpc" => "2.0", "id" => 1, "method" => "tools/call", "params" => Dict("name" => "noisy"))
+    server = `$(Base.julia_cmd()) --project=$(pkgdir(SandboxMCPRepl)) --startup-file=no -e $(script)`
+    lines = readlines(pipeline(server; stdin=IOBuffer(JSON.json(message)), stderr=devnull))
+    @test JSON.parse(only(lines))["result"]["content"][1]["text"] == "ok"
 end
 
 end # testset SandboxMCPRepl
