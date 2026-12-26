@@ -12,7 +12,7 @@ Requires Julia ≥1.12 and bubblewrap (`bwrap`) for a sandbox.
 
 ## Tools
 
-- **julia_eval(code, env_path?, timeout?)** — execute Julia code in a persistent session. `env_path` sets the Julia project directory (omit for a temporary session). `timeout` defaults to 600s. If no `env_path` is specified the session is not persisted. If a call times out or is cancelled, its session is closed and its state is lost.
+- **julia_eval(code, env_path?, timeout?)** — execute Julia code in a persistent session. `env_path` sets the Julia project directory (omit for a temporary session). `timeout` defaults to 600s. If no `env_path` is specified the session is not persisted. If a call times out or is cancelled, its session is closed and its state is lost. `code` can be at most 8 MiB.
 - **julia_restart(env_path)** — stop the session for that `env_path`. A fresh session is created on the next `julia_eval` call.
 - **julia_list_sessions** — list active sessions and their status
 
@@ -76,6 +76,15 @@ Examples:
     -- julia +1.9               Use juliaup channel 1.9
     -- julia +1.9 --threads=4   Use juliaup channel 1.9 with 4 threads
     -- /opt/julia/bin/julia     Use a specific Julia binary
+```
+
+## Development
+
+`Pkg.test()` runs the normal tests. The reference tests check the server against the official MCP Python SDK and JSON Schemas. They need Linux, and install Python in `test/reference`:
+
+```sh
+julia --project=test/reference -e 'using Pkg; Pkg.instantiate()'
+julia --project=test/reference test/reference/runtests.jl
 ```
 
 ## Alternatives
