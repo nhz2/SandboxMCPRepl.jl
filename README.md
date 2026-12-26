@@ -12,9 +12,20 @@ Requires Julia ≥1.12 and bubblewrap (`bwrap`) for a sandbox.
 
 ## Tools
 
-- **julia_eval(code, env_path?, timeout?)** — execute Julia code in a persistent session. `env_path` sets the Julia project directory (omit for a temporary session). `timeout` defaults to 600s. If no `env_path` is specified the session is not persisted. The sandbox depot is temporary, so package downloads/precompile cache do not persist.
+- **julia_eval(code, env_path?, timeout?)** — execute Julia code in a persistent session. `env_path` sets the Julia project directory (omit for a temporary session). `timeout` defaults to 600s. If no `env_path` is specified the session is not persisted. If a call times out or is cancelled, its session is closed and its state is lost.
 - **julia_restart(env_path)** — stop the session for that `env_path`. A fresh session is created on the next `julia_eval` call.
 - **julia_list_sessions** — list active sessions and their status
+
+## Security
+
+`julia_eval` runs any code the AI assistant writes, so the sandbox is what protects your computer. The launcher used by the plugins below blocks network access and limits writes to the project directory. Code in the sandbox can still:
+
+- Read `/usr`, `/etc`, `/sys`, `~/.julia`, `~/bin`, `~/.local/bin`, `~/packages`, and the Julia installation.
+- Read the environment variables of the MCP server, including any API keys in them. Anything the code prints is sent to the AI model.
+- Change any file in the project directory. This includes files that other programs run later outside of the sandbox, such as `.git/hooks` and `.claude/settings.json`.
+- Use the GPU devices directly.
+
+The code and output of sessions with an `env_path` are saved as plain text in `agent-logs`.
 
 ## Installation
 
@@ -29,7 +40,7 @@ GPU packages like CUDA.jl can work inside the sandbox: the launcher binds the NV
 /plugin install julia-repl@nhz2-plugins
 ```
 
-The sandbox creates `agent-depot` and `agent-logs` directories in the project directory; you may want to add them to `.gitignore`.
+The sandbox creates `agent-depot` (the Julia depot, with the precompile cache) and `agent-logs` directories in the project directory; you may want to add them to `.gitignore`.
 
 The launcher can be configured with environment variables, for example via the `"env"` key of `~/.claude/settings.json` or a project's `.claude/settings.json`:
 

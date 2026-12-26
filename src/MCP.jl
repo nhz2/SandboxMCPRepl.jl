@@ -1,11 +1,11 @@
 """
-A small Model Context Protocol (MCP) server. It supports tools, but not other MCP
-features like resources and prompts.
+A small Model Context Protocol (MCP) server. It supports tools, and lets the client
+cancel tool calls. It doesn't support optional MCP features like resources and prompts.
 
 The client starts the server as a subprocess. It writes requests to the server's
 stdin and reads responses from its stdout. Each message is a JSON object on its
 own line. The client can send a new request before earlier ones are answered, and
-responses can come back in any order.
+the results of tool calls can come back in any order.
 
 The protocol is described at https://modelcontextprotocol.io/specification/2025-11-25
 """
@@ -14,9 +14,9 @@ module MCP
 using JSON: JSON
 
 # The protocol versions we support, newest first.
-# We don't support sending several requests in one JSON array, which was added in
-# 2025-03-26 and removed in 2025-06-18.
-const PROTOCOL_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
+# 2025-03-26 is missing because it requires servers to accept several requests in one
+# JSON array. No other version has that.
+const PROTOCOL_VERSIONS = ("2025-11-25", "2025-06-18", "2024-11-05")
 
 # Standard JSON-RPC error codes
 const PARSE_ERROR = -32700
@@ -30,16 +30,66 @@ struct RPCError <: Exception
     message::String
 end
 
+const RequestId = Union{String, Integer}
+
+"""
+A tool call that the client is waiting for.
+
+A call ends in one of two ways: it is finished or it is cancelled. Whichever happens
+first wins. The client only gets a response if the call finished.
+"""
+mutable struct Call
+    const id::RequestId
+    @atomic state::Symbol # :running, :finished or :cancelled
+    Call(id) = new(id, :running)
+end
+
+is_cancelled(call::Call)::Bool = (@atomic call.state) === :cancelled
+
+"""
+    finish!(call::Call)::Bool
+
+Finish the call, so that it can't be cancelled anymore. Returns `false` if it was
+already cancelled.
+"""
+function finish!(call::Call)::Bool
+    @atomicreplace call.state :running => :finished
+    !is_cancelled(call)
+end
+
+"""
+    cancel!(call::Call)::Bool
+
+Cancel the call. Returns `false` if it had already ended.
+"""
+cancel!(call::Call)::Bool = (@atomicreplace call.state :running => :cancelled).success
+
+# The Julia types of parsed JSON values
+const JSON_TYPES = Dict{String, Type}(
+    "string" => AbstractString,
+    "number" => Real,
+    "integer" => Integer,
+    "boolean" => Bool,
+    "object" => AbstractDict,
+    "array" => AbstractVector,
+)
+
+function has_json_type(value, type::String)::Bool
+    # In Julia, `Bool` is a subtype of `Integer`, but in JSON true and false aren't numbers.
+    value isa Bool ? type == "boolean" : value isa JSON_TYPES[type]
+end
+
 """
 An argument of a tool.
 
-`schema` can have more JSON Schema keywords that describe the allowed values, for
-example `Dict("enum" => ["a", "b"])`. It is only sent to the client. The server doesn't
-check it, so the tool's handler still has to check its arguments.
+The server checks that the argument has the right `type`. `schema` can have more JSON
+Schema 2020-12 keywords that describe the allowed values, for example
+`Dict("enum" => ["a", "b"])`. Those are only sent to the client, so the tool's handler
+still has to check them.
 """
 Base.@kwdef struct ToolParameter
     name::String
-    type::String # JSON Schema type
+    type::String # one of the keys of `JSON_TYPES`
     description::String
     required::Bool = false
     default::Any = nothing # `nothing` means there is no default
@@ -49,15 +99,22 @@ end
 """
 A tool that the client can call.
 
-`handler` takes a dictionary of arguments and returns a `String` or a `ToolResult`.
-Handlers can run at the same time on different threads, so they must lock any shared
-data that can change.
+`handler` takes a dictionary of arguments and a [`Call`](@ref), and returns a `String` or
+a `ToolResult`. Handlers can run at the same time on different threads, so they must
+lock any shared data that can change.
+
+A slow handler should check `is_cancelled(call)` and stop early if it is true. If the
+handler does something that depends on whether the client gets the result, it should
+call `finish!(call)` first to find out.
+
+`read_only` tells the client that the tool doesn't change anything.
 """
 Base.@kwdef struct Tool
     name::String
     description::String
     parameters::Vector{ToolParameter} = ToolParameter[]
     handler::Function
+    read_only::Bool = false
 end
 
 """
@@ -85,32 +142,63 @@ function input_schema(tool::Tool)
         "type" => "object",
         "properties" => properties,
         "required" => [p.name for p in tool.parameters if p.required],
+        "additionalProperties" => false,
     )
 end
 
-function call_tool(server::Server, params::AbstractDict)::ToolResult
+function describe(tool::Tool)
+    Dict{String, Any}(
+        "name" => tool.name,
+        "description" => tool.description,
+        "inputSchema" => input_schema(tool),
+        "annotations" => Dict{String, Any}("readOnlyHint" => tool.read_only),
+    )
+end
+
+"""
+    check_arguments(tool::Tool, arguments::AbstractDict)::Union{String, Nothing}
+
+Returns a message that describes what is wrong with the arguments, or `nothing` if they
+are fine.
+"""
+function check_arguments(tool::Tool, arguments::AbstractDict)::Union{String, Nothing}
+    for name in keys(arguments)
+        any(p -> p.name == name, tool.parameters) || return "unknown argument: $(name)"
+    end
+    for p in tool.parameters
+        if !haskey(arguments, p.name)
+            p.required && return "missing required argument: $(p.name)"
+        elseif !has_json_type(arguments[p.name], p.type)
+            return "wrong type for argument $(p.name), expected type: $(p.type)"
+        end
+    end
+    nothing
+end
+
+function call_tool(server::Server, params::AbstractDict, call::Call)::ToolResult
     name = get(params, "name", nothing)
+    name isa String || throw(RPCError(INVALID_PARAMS, "The tool name must be a string"))
     idx = findfirst(t -> t.name == name, server.tools)
     isnothing(idx) && throw(RPCError(INVALID_PARAMS, "Unknown tool: $(name)"))
     tool = server.tools[idx]
     given = something(get(params, "arguments", nothing), Dict{String, Any}())
     given isa AbstractDict || throw(RPCError(INVALID_PARAMS, "arguments must be an object"))
-    arguments = Dict{String, Any}(given)
     # From here on, errors are returned as tool results, so that the AI model can read
     # them. Clients don't always show JSON-RPC errors to the model.
-    for p in tool.parameters
-        haskey(arguments, p.name) && continue
-        p.required && return ToolResult("Error: missing required argument: $(p.name)", true)
-        isnothing(p.default) || (arguments[p.name] = p.default)
-    end
+    problem = check_arguments(tool, given)
+    isnothing(problem) || return ToolResult("Error: " * problem, true)
+    defaults = Dict{String, Any}(p.name => p.default for p in tool.parameters if !isnothing(p.default))
     try
-        result = tool.handler(arguments)
+        result = tool.handler(merge(defaults, given), call)
         result isa ToolResult ? result : ToolResult(result, false)
     catch e
         ToolResult("Error: " * sprint(showerror, e), true)
     end
 end
 
+"""
+Answer any request except for `tools/call`.
+"""
 function request_result(server::Server, method::String, params::AbstractDict)::Dict{String, Any}
     if method == "initialize"
         requested = get(params, "protocolVersion", nothing)
@@ -122,89 +210,168 @@ function request_result(server::Server, method::String, params::AbstractDict)::D
     elseif method == "ping"
         Dict{String, Any}()
     elseif method == "tools/list"
-        Dict{String, Any}("tools" => [
-            Dict{String, Any}("name" => t.name, "description" => t.description, "inputSchema" => input_schema(t))
-            for t in server.tools
-        ])
-    elseif method == "tools/call"
-        result = call_tool(server, params)
-        Dict{String, Any}(
-            "content" => [Dict{String, Any}("type" => "text", "text" => result.text)],
-            "isError" => result.is_error,
-        )
+        # We send all the tools at once and never give out a cursor, so any cursor is invalid.
+        isnothing(get(params, "cursor", nothing)) || throw(RPCError(INVALID_PARAMS, "Invalid cursor"))
+        Dict{String, Any}("tools" => describe.(server.tools))
     else
         throw(RPCError(METHOD_NOT_FOUND, "Method not found: $(method)"))
     end
 end
 
-function response_json(id, key::String, value)::String
-    JSON.json(Dict{String, Any}("jsonrpc" => "2.0", "id" => id, key => value))
+"""
+The state of the server while it is connected to a client.
+"""
+struct Connection
+    server::Server
+    responses::Channel{String}
+    calls::Dict{Call, Task} # Calls that haven't ended yet
+    calls_lock::ReentrantLock
+end
+Connection(server::Server) = Connection(server, Channel{String}(Inf), Dict{Call, Task}(), ReentrantLock())
+
+function send(connection::Connection, id::Union{RequestId, Nothing}, key::String, value)::Nothing
+    message = Dict{String, Any}("jsonrpc" => "2.0", key => value)
+    # The id is left out of an error if we couldn't read the id of the request.
+    isnothing(id) || (message["id"] = id)
+    # Messages must be valid UTF-8, but text from the client or from a tool might not be.
+    put!(connection.responses, replace(JSON.json(message), !isvalid => '\ufffd'))
+    nothing
+end
+
+send_result(connection::Connection, id, result) = send(connection, id, "result", result)
+
+function send_error(connection::Connection, id, e)
+    if !(e isa RPCError)
+        @error "Internal error" exception=(e, catch_backtrace())
+        e = RPCError(INTERNAL_ERROR, "Internal error")
+    end
+    send(connection, id, "error", Dict{String, Any}("code" => e.code, "message" => e.message))
+end
+
+function start_call(connection::Connection, id::RequestId, params::AbstractDict)
+    call = Call(id)
+    # The task needs the lock to remove the call, so it can't do that before we add it.
+    @lock connection.calls_lock begin
+        connection.calls[call] = Threads.@spawn run_call(connection, call, params)
+    end
+end
+
+function run_call(connection::Connection, call::Call, params::AbstractDict)
+    try
+        result = call_tool(connection.server, params, call)
+        finish!(call) && send_result(connection, call.id, Dict{String, Any}(
+            "content" => [Dict{String, Any}("type" => "text", "text" => result.text)],
+            "isError" => result.is_error,
+        ))
+    catch e
+        finish!(call) && send_error(connection, call.id, e)
+    finally
+        @lock connection.calls_lock delete!(connection.calls, call)
+    end
 end
 
 """
-    respond(server::Server, line::String)::Union{String, Nothing}
-
-Handle one line of input. Returns the response to send back, or `nothing` if the
-message doesn't need one. If something goes wrong, the response contains the error.
+Handle a `notifications/cancelled` message. It is ignored if there is no such call, since
+the call may have finished while the message was on its way.
 """
-function respond(server::Server, line::String)::Union{String, Nothing}
-    id = nothing # Stays null in the response if the message isn't a valid request
+function cancel_call(connection::Connection, params)
+    params isa AbstractDict || return
+    id = get(params, "requestId", nothing)
+    is_request_id(id) || return
+    calls = @lock connection.calls_lock filter(c -> c.id == id, collect(keys(connection.calls)))
+    for call in calls
+        cancel!(call) && @info "The client cancelled a tool call" id reason=get(params, "reason", nothing)
+    end
+end
+
+"""
+Cancel all calls and wait for them to stop.
+"""
+function cancel_all_calls(connection::Connection)
+    calls = @lock connection.calls_lock copy(connection.calls)
+    foreach(cancel!, keys(calls))
+    foreach(wait, values(calls))
+end
+
+is_request_id(id)::Bool = id isa RequestId && !(id isa Bool)
+
+"""
+    handle_line(connection::Connection, line::String)
+
+Handle one line of input. Tool calls are started in a new task, and everything else is
+done right away. This makes sure that a call has been started before we handle a later
+message that cancels it.
+"""
+function handle_line(connection::Connection, line::String)::Nothing
+    id = nothing
     try
         message = try
+            isvalid(line) || error("invalid UTF-8")
             JSON.parse(line)
         catch
             throw(RPCError(PARSE_ERROR, "Parse error"))
         end
-        if !(message isa AbstractDict) || get(message, "jsonrpc", nothing) != "2.0"
-            throw(RPCError(INVALID_REQUEST, "Invalid request"))
+        message isa AbstractDict || throw(RPCError(INVALID_REQUEST, "Invalid request"))
+        # Get the id first, so that errors about the rest of the message can include it.
+        has_id = haskey(message, "id")
+        if has_id && is_request_id(message["id"])
+            id = message["id"]
         end
-        # A message without an id is a notification, which we can ignore. A message without
-        # a method is a response, but we never send requests to the client, so ignore it too.
-        haskey(message, "id") && haskey(message, "method") || return nothing
-        request_id, method = message["id"], message["method"]
-        # `Bool` is a subtype of `Integer` in Julia, but true and false aren't valid ids.
-        valid_id = request_id isa Union{String, Integer} && !(request_id isa Bool)
-        if !valid_id || !(method isa String)
-            throw(RPCError(INVALID_REQUEST, "Invalid request"))
-        end
-        id = request_id
+        method = get(message, "method", nothing)
         params = something(get(message, "params", nothing), Dict{String, Any}())
-        params isa AbstractDict || throw(RPCError(INVALID_PARAMS, "params must be an object"))
-        response_json(id, "result", request_result(server, method, params))
-    catch e
-        if !(e isa RPCError)
-            @error "Internal error" exception=(e, catch_backtrace())
-            e = RPCError(INTERNAL_ERROR, "Internal error")
+        if get(message, "jsonrpc", nothing) != "2.0"
+            throw(RPCError(INVALID_REQUEST, "Invalid request"))
+        elseif isnothing(method) && (haskey(message, "result") || haskey(message, "error"))
+            # This is a response, but we never send requests to the client, so ignore it.
+        elseif !(method isa String) || (has_id && isnothing(id))
+            throw(RPCError(INVALID_REQUEST, "Invalid request"))
+        elseif !has_id
+            # This is a notification, which never gets a response.
+            method == "notifications/cancelled" && cancel_call(connection, params)
+        elseif !(params isa AbstractDict)
+            throw(RPCError(INVALID_PARAMS, "params must be an object"))
+        elseif method == "tools/call"
+            start_call(connection, id, params)
+        else
+            send_result(connection, id, request_result(connection.server, method, params))
         end
-        response_json(id, "error", Dict{String, Any}("code" => e.code, "message" => e.message))
+    catch e
+        send_error(connection, id, e)
     end
+    nothing
 end
 
 """
     serve(server::Server, input::IO, output::IO)
 
-Read requests from `input` and write responses to `output`. Returns when `input`
-is closed and all requests have been answered.
+Read messages from `input` and write responses to `output`. When `input` is closed, the
+client is gone, so this cancels the calls that are still running and returns.
 
-Each message is handled in its own task, possibly on another thread, so a slow request
-doesn't hold up the others. The tasks put their responses in a channel, and only this
-function writes to `output`, so responses never get mixed together.
+Each tool call runs in its own task, possibly on another thread, so a slow call doesn't
+hold up other messages. The responses go through a channel, and only this function writes
+to `output`, so responses never get mixed together.
 """
 function serve(server::Server, input::IO, output::IO)
-    responses = Channel{String}(Inf) do channel
-        @sync for line in eachline(input)
-            isempty(strip(line)) && continue
-            Threads.@spawn begin
-                response = respond(server, line)
-                isnothing(response) || put!(channel, response)
-                nothing # `@sync` keeps the task's result in memory, so don't return the response
-            end
+    connection = Connection(server)
+    reader = Threads.@spawn try
+        for line in eachline(input)
+            isempty(strip(line)) || handle_line(connection, line)
         end
+    finally
+        cancel_all_calls(connection)
+        close(connection.responses)
     end
-    for response in responses
-        write(output, response * "\n")
-        flush(output)
+    try
+        for response in connection.responses
+            write(output, response * "\n")
+            flush(output)
+        end
+    catch
+        # We can't write to the client anymore, so nobody is waiting for the calls.
+        cancel_all_calls(connection)
+        rethrow()
     end
+    wait(reader) # Throws if reading failed
 end
 
 """

@@ -7,6 +7,7 @@ struct VersionRequested <: Exception end
 
 const MAX_CODE_SIZE = 2^23
 const MAX_READ_PACKET_SIZE = 2^23
+const MAX_TIMEOUT = 1e6 # seconds
 const DEFAULT_OUT_LIMIT = 20000
 const THIS_PACKAGE_VERSION::String = string(pkgversion(@__MODULE__))
 
@@ -15,6 +16,7 @@ include("session.jl")
 
 # The MCP server may call several tool handlers at once. Each handler holds this lock for
 # its whole call, so only one tool call runs at a time, even across different sessions.
+# This also limits how much work a client can start at once.
 const SERVER_LOCK = ReentrantLock()
 const SESSIONS = Dict{String, JuliaSession}()
 const SESSION_LOGS = Dict{String, String}()
@@ -23,15 +25,32 @@ const LOG_DIR = Ref("")
 const JULIA_CMD = String[]
 const OUT_LIMIT = Ref(0)
 
-function julia_eval_handler(params)::Union{String, MCP.ToolResult}
+# The key of a session in `SESSIONS`. "dir" and "dir/" are the same session.
+session_path(env_path::String)::String = dirname(joinpath(abspath(env_path), ""))
+
+tool_error(message::String) = MCP.ToolResult("Error: " * message, true)
+
+function julia_eval_handler(params, call::MCP.Call)::MCP.ToolResult
+    code::String = params["code"]
+    env_path::String = params["env_path"]
+    timeout = params["timeout"]
+    # Check the arguments before touching the session, so that a mistake doesn't break it.
+    if sizeof(code) > MAX_CODE_SIZE
+        return tool_error("code is over the limit of $(MAX_CODE_SIZE) bytes")
+    end
+    if !(0 < timeout ≤ MAX_TIMEOUT)
+        return tool_error("timeout must be more than 0 and at most $(MAX_TIMEOUT) seconds")
+    end
+    is_temp = isempty(env_path)
+    abs_env_path = session_path(env_path)
+    if !is_temp && !isdir(abs_env_path)
+        return tool_error("env_path directory does not exist: $(repr(abs_env_path))")
+    end
     lock(SERVER_LOCK) do
-        deadline = time_ns() + round(UInt64, params["timeout"]*1E9)
-        env_path = params["env_path"]
-        abs_env_path = abspath(env_path)
-        is_temp = isempty(env_path)
-        if !is_temp && !isdir(abs_env_path)
-            return MCP.ToolResult("Error: env_path directory does not exist: $(repr(abs_env_path))", true)
+        if MCP.is_cancelled(call)
+            return tool_error("cancelled before it started")
         end
+        deadline = time_ns() + round(UInt64, timeout*1E9)
         session = if is_temp
             JuliaSession(; use_revise=false, worker_env=WORKER_ENV, julia_cmd=JULIA_CMD)
         else
@@ -49,18 +68,24 @@ function julia_eval_handler(params)::Union{String, MCP.ToolResult}
                     SESSION_LOGS[abs_env_path] = new_log_path
                 end
             end
-            code::String = params["code"]
-            eval_results = eval_session!(session, code, deadline, OUT_LIMIT[])
-            r = nice_string(eval_results)
+            eval_results = eval_session!(session, code, deadline, OUT_LIMIT[]) do
+                MCP.is_cancelled(call)
+            end
+            cancelled = !MCP.finish!(call)
+            if cancelled
+                # Assume that the session is in a bad state. The code may have finished just
+                # before it was cancelled, but the client will never see its result.
+                clean_up_session!(session)
+            end
             if !isempty(LOG_DIR[]) && !is_temp
-                out_log = log_string(eval_results)
+                out_log = cancelled ? "[STATUS] Cancelled" : log_string(eval_results)
                 open(SESSION_LOGS[abs_env_path]; append=true) do io
                     println(io, "[CODE]")
                     println(io, code)
                     println(io, out_log)
                 end
             end
-            r
+            MCP.ToolResult(nice_string(eval_results), eval_results.worker_died || eval_results.threw)
         catch e
             clean_up_session!(session)
             MCP.ToolResult(repr(e), true)
@@ -170,18 +195,22 @@ end
 
 # --- Callback handlers ---
 
-function julia_restart_handler(params)
+function julia_restart_handler(params, call::MCP.Call)::MCP.ToolResult
+    path = session_path(params["env_path"])
     lock(SERVER_LOCK) do
-        clean_up_session!(get!(SESSIONS, abspath(params["env_path"])) do
-            JuliaSession(; use_revise=true, project_path=abspath(params["env_path"]),
-                worker_env=WORKER_ENV, julia_cmd=JULIA_CMD,
-            )
-        end)
-        "Session restarted. A fresh session will start on next julia_eval call."
+        # Once a restart begins it can't be cancelled.
+        if !MCP.finish!(call)
+            return tool_error("cancelled before it started")
+        end
+        if !haskey(SESSIONS, path)
+            return tool_error("there is no session for $(repr(path))")
+        end
+        clean_up_session!(SESSIONS[path])
+        MCP.ToolResult("Session restarted. A fresh session will start on next julia_eval call.", false)
     end
 end
 
-function julia_list_sessions_handler(params)
+function julia_list_sessions_handler(params, call::MCP.Call)::String
     lock(SERVER_LOCK) do
         if isempty(SESSIONS)
             "No active Julia sessions."
@@ -192,6 +221,13 @@ function julia_list_sessions_handler(params)
             ]
             "Active Julia sessions:\n" * join(lines, "\n")
         end
+    end
+end
+
+function close_all_sessions()
+    lock(SERVER_LOCK) do
+        foreach(clean_up_session!, values(SESSIONS))
+        empty!(SESSIONS)
     end
 end
 
@@ -217,6 +253,7 @@ function create_mcp_server()
                 Persistent REPL session with state preserved between calls.
                 Each env_path gets its own session, started lazily.
                 Omit env_path for a temporary one-shot session.
+                If a call times out or is cancelled, its session is closed and all of its state is lost.
                 Use `@doc` to read docstrings, e.g. `@doc sort`.
                 """,
                 parameters = [
@@ -247,7 +284,7 @@ function create_mcp_server()
                 Restart a Julia session, clearing session state.
 
                 IMPORTANT: Restarting is slow and loses all session state. Very rarely needed.
-                Revise.jl is loaded automatically in every session, so code changes to loaded packages are picked up without restarting.
+                Revise.jl is loaded automatically in every session with an env_path, so code changes to loaded packages are picked up without restarting.
                 Only restart as a last resort when the session is truly broken, or code changes that Revise cannot fix.
                 Do NOT restart just because source files were edited between script or test runs — Revise picks up those changes automatically.
                 """,
@@ -266,7 +303,8 @@ function create_mcp_server()
                 description = """
                 List all active Julia sessions and their environments.
                 """,
-                handler = julia_list_sessions_handler
+                handler = julia_list_sessions_handler,
+                read_only = true,
             ),
         ]
     )
@@ -290,7 +328,12 @@ function @main(args::Vector{String})
         exit(1)
     end
     server = create_mcp_server()
-    MCP.serve_stdio(server)
+    atexit(kill_all_workers)
+    try
+        MCP.serve_stdio(server)
+    finally
+        close_all_sessions()
+    end
     return
 end
 

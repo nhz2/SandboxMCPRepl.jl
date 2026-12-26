@@ -6,7 +6,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## Unreleased
 
-- Replaced the ModelContextProtocol.jl dependency with a small built-in MCP server. The tools work the same as before.
+- Replaced the ModelContextProtocol.jl dependency with a small built-in MCP server.
+- Cancelling a tool call now works. Cancelling a running `julia_eval` closes its session.
+- When the client disconnects or the server is terminated, running evals are now stopped right away.
+- Timeouts are now enforced when the code has started other programs. Those programs are also killed.
+- `julia_eval` results are now marked as errors if the code throws an error, times out, or makes the worker exit.
+- Invalid arguments now return a clear error, and no longer close the session. This includes misspelled argument names.
+- Fixed a hang when `julia_eval` was given more than 8 MiB of code.
+- `julia_restart` now returns an error if there is no session for `env_path`.
+- `dir` and `dir/` are now the same session.
+- Removed support for MCP version 2025-03-26, because it requires JSON-RPC batches. Clients that ask for it are offered 2025-11-25.
 
 ## [v0.3.2](https://github.com/nhz2/SandboxMCPRepl.jl/tree/v0.3.2) - 2026-09-07
 

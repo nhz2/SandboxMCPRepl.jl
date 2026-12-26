@@ -47,7 +47,7 @@ const REVISE_STARTUP = """
     end
     """
 
-function repl_worker_script(; sentinel::Vector{UInt8}, startup::String)::String
+function repl_worker_script(; sentinel::Vector{UInt8}, error_sentinel::Vector{UInt8}, startup::String)::String
     """
     $(startup)
     using InteractiveUtils
@@ -63,10 +63,12 @@ function repl_worker_script(; sentinel::Vector{UInt8}, startup::String)::String
             error("repl had a short read. Expected \$(n_to_read) got \$(length(code))")
         end
         ## EVAL and PRINT##
+        local threw = false
         try
             @isdefined(Revise) && Revise.revise(;throw=true)
             invokelatest(show, stdout,  MIME"text/plain"(), include_string(Main, String(code)))
         catch e
+            threw = true
             try
                 print(stdout, "\\nERROR: ")
                 invokelatest(showerror, stdout, e)
@@ -83,7 +85,7 @@ function repl_worker_script(; sentinel::Vector{UInt8}, startup::String)::String
                 println(stdout, "\\nERROR PRINTING ERROR")
             end
         end
-        write(stdout, $(sentinel))
+        write(stdout, threw ? $(error_sentinel) : $(sentinel))
         flush(stdout)
         flush(stderr)
         ## LOOP ##
@@ -96,7 +98,8 @@ mutable struct JuliaSession
     use_revise::Bool
     project_path::Union{String, Nothing}
     worker_env::Dict{String, String}
-    sentinel::Vector{UInt8}
+    sentinel::Vector{UInt8} # The worker prints this after running code
+    error_sentinel::Vector{UInt8} # The worker prints this instead if the code threw an error
     working::Bool
     fresh::Bool
     worker_in::Pipe
@@ -105,6 +108,7 @@ mutable struct JuliaSession
     worker_err::Pipe
     event_channel::Channel{Pair{Symbol, Vector{UInt8}}}
     worker::Union{Base.Process, Nothing} # output of `run` or `nothing`
+    worker_pid::Union{Cint, Nothing}
     temp_dir_to_cleanup::Union{String, Nothing}
 end
 
@@ -115,7 +119,9 @@ function JuliaSession(;
         worker_env::Dict{String, String}=Dict{String, String}(),
         display_lines = 150
     )
-    sentinel = [codeunits("\n__JULIA-MCP-SENTINEL__"); rand(RandomDevice(), UInt8('A'):UInt8('Z'), 32); UInt8('\n');]
+    random_letters = rand(RandomDevice(), UInt8('A'):UInt8('Z'), 32)
+    sentinel = [codeunits("\n__JULIA-MCP-SENTINEL__"); random_letters; UInt8('\n');]
+    error_sentinel = [codeunits("\n__JULIA-MCP-ERROR-SENTINEL__"); random_letters; UInt8('\n');]
     worker_env = let
         d = merge(
             copy(ENV),
@@ -137,6 +143,7 @@ function JuliaSession(;
         project_path,
         worker_env,
         sentinel,
+        error_sentinel,
         false,
         true,
         Pipe(),
@@ -146,11 +153,49 @@ function JuliaSession(;
         Channel{Pair{Symbol, Vector{UInt8}}}(6),
         nothing,
         nothing,
+        nothing,
     )
+end
+
+# The workers that are running, so that they can be killed if the server exits early.
+const WORKER_PIDS = Set{Cint}()
+const WORKER_PIDS_LOCK = ReentrantLock()
+
+"""
+Kill a worker and the programs it started right away. Programs that moved themselves to
+another process group are missed, and so are all of the worker's programs on Windows.
+"""
+function kill_worker_group(pid::Cint)
+    # Each worker leads its own process group, and a negative pid means the whole group.
+    ccall(:uv_kill, Cint, (Cint, Cint), Sys.iswindows() ? pid : -pid, Base.SIGKILL)
+    nothing
+end
+
+# Runs when the server exits, for example because of a SIGTERM.
+function kill_all_workers()
+    @lock WORKER_PIDS_LOCK foreach(kill_worker_group, WORKER_PIDS)
 end
 
 # This will leak on errors, instead of crashing the server.
 function clean_up_session!(x::JuliaSession)
+    # Stop the worker first. Closing `worker_in` can block while the worker is alive and
+    # not reading from it.
+    try
+        worker = x.worker
+        if !isnothing(worker) && !process_exited(worker)
+            kill(worker) # This gives the worker a chance to clean up
+            timedwait(() -> process_exited(worker), 2.0; pollint=0.01)
+        end
+        pid = x.worker_pid
+        if !isnothing(pid)
+            kill_worker_group(pid)
+            timedwait(() -> process_exited(worker), 5.0; pollint=0.01)
+            @lock WORKER_PIDS_LOCK delete!(WORKER_PIDS, pid)
+        end
+    catch
+    end
+    x.worker = nothing
+    x.worker_pid = nothing
     try
         close(x.worker_in)
     catch
@@ -178,22 +223,6 @@ function clean_up_session!(x::JuliaSession)
     end
     x.event_channel = Channel{Pair{Symbol, Vector{UInt8}}}(6)
     try
-        worker = x.worker
-        if !isnothing(worker) && !process_exited(worker)
-            for i in 1:2
-                kill(worker)
-                sleep(0.1)
-                process_exited(worker) && break
-            end
-            while !process_exited(worker)
-                kill(worker)
-                sleep(2.0)
-            end
-        end
-    catch
-    end
-    x.worker = nothing
-    try
         temp_dir_to_cleanup = x.temp_dir_to_cleanup
         !isnothing(temp_dir_to_cleanup) && rm(temp_dir_to_cleanup; force=true, recursive=true)
     catch
@@ -215,15 +244,19 @@ function reset_session!(x::JuliaSession)::JuliaSession
     else
         abspath(proj_path)
     end
-    script = repl_worker_script(;x.sentinel, startup=ifelse(x.use_revise,REVISE_STARTUP,""))
+    script = repl_worker_script(;x.sentinel, x.error_sentinel, startup=ifelse(x.use_revise,REVISE_STARTUP,""))
     try
+        julia = setenv(Cmd([x.julia_cmd..., "--project=$(pwd)", "-e", script]), x.worker_env; dir=pwd)
         cmd = pipeline(
-            setenv(Cmd([x.julia_cmd..., "--project=$(pwd)", "-e", script]), x.worker_env; dir=pwd);
+            # `detach` puts the worker in its own process group. See `kill_worker_group`.
+            Sys.iswindows() ? julia : detach(julia);
             stdin = x.worker_in,
             stdout = x.worker_out,
             stderr = x.worker_err,
         )
         x.worker = run(cmd; wait=false)
+        x.worker_pid = getpid(x.worker)
+        @lock WORKER_PIDS_LOCK push!(WORKER_PIDS, x.worker_pid)
         sleep(0.1)
         spawn_reader(:err, x.event_channel, x.worker_err)
         spawn_reader(:out, x.event_channel, x.worker_out)
@@ -314,6 +347,7 @@ struct EvalResults
     timed_out::Bool
     worker_died::Bool
     exitcode::Int64 # only valid if worker_died is true
+    threw::Bool # The code threw an error, but the worker is fine
 end
 
 # This is how the results get presented to the AI
@@ -357,13 +391,40 @@ function log_string(r::EvalResults)::String
     String(take!(io))
 end
 
-function eval_session!(x::JuliaSession, code::String, deadline::UInt64, out_limit::Int64)::EvalResults
+"""
+    take_event!(event_channel)
+
+Wait up to about 0.1 seconds for an event. Returns a `:timer` event if there was none.
+"""
+function take_event!(event_channel::Channel{Pair{Symbol, Vector{UInt8}}})
+    isready(event_channel) && return take!(event_channel)
+    timer = Timer(0.1) do t
+        try
+            put!(event_channel, :timer=>UInt8[])
+        catch
+        end
+        nothing
+    end
+    event = take!(event_channel)
+    close(timer)
+    event
+end
+
+"""
+    eval_session!(is_cancelled, x::JuliaSession, code::String, deadline::UInt64, out_limit::Int64)::EvalResults
+
+Run `code` in the session's worker. If the code runs past the `deadline`, or `is_cancelled()`
+becomes true, the worker is killed and the session is cleaned up.
+"""
+function eval_session!(is_cancelled, x::JuliaSession, code::String, deadline::UInt64, out_limit::Int64)::EvalResults
     @assert x.working
     @assert out_limit ≥ 256
     in_writer = x.in_writer
     @assert !isnothing(in_writer)
     worker = x.worker
     @assert !isnothing(worker)
+    worker_pid = x.worker_pid
+    @assert !isnothing(worker_pid)
     @assert !in_writer.writing_flag[]
     time_left() = (deadline - time_ns())%Int64
     event_channel = x.event_channel
@@ -395,57 +456,42 @@ function eval_session!(x::JuliaSession, code::String, deadline::UInt64, out_limi
         nothing
     end
     while true
-        if time_left() ≤ 0 && !timed_out
-            try
-                close(x.worker_in)
-            catch
-            end
-            try
-                close(in_writer.channel)
-            catch
-            end
-            # Hopefully capture a nice stack trace, so don't close event_channel
+        if is_cancelled()
+            kill_worker_group(worker_pid)
+        elseif time_left() ≤ 0 && !timed_out
             timed_out = true
-            kill(worker)
-        elseif time_left() ≤ -Int64(10)^10 && !process_exited(worker)
-            close(x.worker_out.in)
-            close(x.worker_err.in)
-            kill(worker)
-            sleep(2.0)
+            kill(worker) # Hopefully the worker prints a nice stack trace before it exits
+        elseif time_left() ≤ -5*Int64(10)^9
+            kill_worker_group(worker_pid)
         end
         if process_exited(worker)
-            # Drain stdout and stderr
+            # Programs started by the worker can keep its stdout and stderr open.
+            kill_worker_group(worker_pid)
+            # Drain stdout and stderr. Some programs can't be killed, so don't wait forever.
             close(x.worker_out.in)
             close(x.worker_err.in)
-            while !out_eof || !err_eof
-                process_event(take!(event_channel))
+            local drain_deadline = time_ns() + 2*UInt64(10)^9
+            while (!out_eof || !err_eof) && time_ns() < drain_deadline
+                process_event(take_event!(event_channel))
             end
-            exitcode = worker.exitcode
+            # Use the same exit code as a shell if the worker was killed by a signal.
+            exitcode = Base.process_signaled(worker) ? 128 + worker.termsignal : worker.exitcode
             clean_up_session!(x)
-            return EvalResults(out, err, timed_out, true, exitcode)
+            return EvalResults(out, err, timed_out, true, exitcode, false)
         end
-        if isready(event_channel)
-            process_event(take!(event_channel))
-        else
-            local timer = Timer(0.1) do t
-                try
-                    put!(event_channel, :timer=>UInt8[])
-                catch
+        process_event(take_event!(event_channel))
+        if !in_writer.writing_flag[] && !timed_out
+            for (sentinel, threw) in ((x.sentinel, false), (x.error_sentinel, true))
+                if out_endswith(out, sentinel)
+                    drop_end!(out, length(sentinel))
+                    return EvalResults(out, err, false, false, 0, threw)
                 end
-                nothing
             end
-            next_event = take!(event_channel)
-            close(timer)
-            process_event(next_event)
-        end
-        if !in_writer.writing_flag[] && out_endswith(out, x.sentinel) && !timed_out
-            # success
-            # drop sentinel
-            drop_end!(out, length(x.sentinel))
-            return EvalResults(out, err, false, false, 0)
         end
     end
 end
+eval_session!(x::JuliaSession, code::String, deadline::UInt64, out_limit::Int64) =
+    eval_session!(Returns(false), x, code, deadline, out_limit)
 
 function gen_log_path(log_dir::String, env_path::String)
     p = relpath(abspath(env_path), abspath(log_dir))
