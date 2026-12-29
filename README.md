@@ -21,7 +21,7 @@ Requires Julia ≥1.12 and bubblewrap (`bwrap`) for a sandbox.
 - **julia_close_session(session)** — stop a session and remove its name.
 - **julia_list_sessions** — list sessions with their status and options.
 
-All agents using the same server, including subagents, share the sessions by name. Different sessions run at the same time. Calls to the same session run one at a time, in the order they were sent. There is no limit on the number of sessions, and each one keeps a Julia process running until it is closed.
+All agents using the same server, including subagents, share the sessions by name. In Claude Code, subagents use the same server as the main agent. In Codex, each subagent starts its own server, so they can't see each other's sessions. Different sessions run at the same time. Calls to the same session run one at a time, in the order they were sent. There is no limit on the number of sessions, and each one keeps a Julia process running until it is closed.
 
 ## Security
 
