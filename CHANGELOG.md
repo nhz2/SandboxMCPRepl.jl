@@ -4,7 +4,7 @@ All notable changes to this package will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
-## Unreleased
+## [v0.4.0](https://github.com/nhz2/SandboxMCPRepl.jl/tree/v0.4.0) - 2026-12-29
 
 - BREAKING: Sessions are now created with the new `julia_create_session` tool, and `julia_eval` and `julia_restart` take a session name instead of `env_path`. Temporary one-shot sessions are gone, so `julia_eval` always needs a session. A number is added to the name of each new session to make it unique.
 - Sessions can set the number of threads and environment variables.

@@ -185,7 +185,7 @@ version = "1.0.0"
 deps = ["Dates", "JSON", "Random"]
 path = "."
 uuid = "a01f8ab4-3772-46a4-8f25-b289fd6fcd4a"
-version = "0.3.2"
+version = "0.4.0"
 
 [[deps.Serialization]]
 uuid = "9e88b42a-f829-5b0c-bbe9-9e923198166b"
