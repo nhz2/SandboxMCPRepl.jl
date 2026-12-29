@@ -30,7 +30,8 @@ struct RPCError <: Exception
     message::String
 end
 
-const RequestId = Union{String, Integer}
+# MCP doesn't limit the size of integer ids, but we only accept ones that fit in an `Int64`.
+const RequestId = Union{String, Int64}
 
 """
 A tool call that the client is waiting for.
@@ -64,20 +65,15 @@ Cancel the call. Returns `false` if it had already ended.
 """
 cancel!(call::Call)::Bool = (@atomicreplace call.state :running => :cancelled).success
 
-# The Julia types of parsed JSON values
+# The Julia types of parsed JSON values. Numbers that don't fit in these types are rejected.
 const JSON_TYPES = Dict{String, Type}(
-    "string" => AbstractString,
-    "number" => Real,
-    "integer" => Integer,
+    "string" => String,
+    "number" => Union{Int64, Float64},
+    "integer" => Int64,
     "boolean" => Bool,
-    "object" => AbstractDict,
-    "array" => AbstractVector,
+    "object" => Dict{String, Any},
+    "array" => Vector{Any},
 )
-
-function has_json_type(value, type::String)::Bool
-    # In Julia, `Bool` is a subtype of `Integer`, but in JSON true and false aren't numbers.
-    value isa Bool ? type == "boolean" : value isa JSON_TYPES[type]
-end
 
 """
 An argument of a tool.
@@ -156,33 +152,33 @@ function describe(tool::Tool)
 end
 
 """
-    check_arguments(tool::Tool, arguments::AbstractDict)::Union{String, Nothing}
+    check_arguments(tool::Tool, arguments::Dict{String, Any})::Union{String, Nothing}
 
 Returns a message that describes what is wrong with the arguments, or `nothing` if they
 are fine.
 """
-function check_arguments(tool::Tool, arguments::AbstractDict)::Union{String, Nothing}
+function check_arguments(tool::Tool, arguments::Dict{String, Any})::Union{String, Nothing}
     for name in keys(arguments)
         any(p -> p.name == name, tool.parameters) || return "unknown argument: $(name)"
     end
     for p in tool.parameters
         if !haskey(arguments, p.name)
             p.required && return "missing required argument: $(p.name)"
-        elseif !has_json_type(arguments[p.name], p.type)
+        elseif !(arguments[p.name] isa JSON_TYPES[p.type])
             return "wrong type for argument $(p.name), expected type: $(p.type)"
         end
     end
     nothing
 end
 
-function call_tool(server::Server, params::AbstractDict, call::Call)::ToolResult
+function call_tool(server::Server, params::Dict{String, Any}, call::Call)::ToolResult
     name = get(params, "name", nothing)
     name isa String || throw(RPCError(INVALID_PARAMS, "The tool name must be a string"))
     idx = findfirst(t -> t.name == name, server.tools)
     isnothing(idx) && throw(RPCError(INVALID_PARAMS, "Unknown tool: $(name)"))
     tool = server.tools[idx]
     given = something(get(params, "arguments", nothing), Dict{String, Any}())
-    given isa AbstractDict || throw(RPCError(INVALID_PARAMS, "arguments must be an object"))
+    given isa Dict{String, Any} || throw(RPCError(INVALID_PARAMS, "arguments must be an object"))
     # From here on, errors are returned as tool results, so that the AI model can read
     # them. Clients don't always show JSON-RPC errors to the model.
     problem = check_arguments(tool, given)
@@ -199,7 +195,7 @@ end
 """
 Answer any request except for `tools/call`.
 """
-function request_result(server::Server, method::String, params::AbstractDict)::Dict{String, Any}
+function request_result(server::Server, method::String, params::Dict{String, Any})::Dict{String, Any}
     if method == "initialize"
         requested = get(params, "protocolVersion", nothing)
         Dict{String, Any}(
@@ -248,7 +244,7 @@ function send_error(connection::Connection, id, e)
     send(connection, id, "error", Dict{String, Any}("code" => e.code, "message" => e.message))
 end
 
-function start_call(connection::Connection, id::RequestId, params::AbstractDict)
+function start_call(connection::Connection, id::RequestId, params::Dict{String, Any})
     call = Call(id)
     # The task needs the lock to remove the call, so it can't do that before we add it.
     @lock connection.calls_lock begin
@@ -256,7 +252,7 @@ function start_call(connection::Connection, id::RequestId, params::AbstractDict)
     end
 end
 
-function run_call(connection::Connection, call::Call, params::AbstractDict)
+function run_call(connection::Connection, call::Call, params::Dict{String, Any})
     try
         result = call_tool(connection.server, params, call)
         finish!(call) && send_result(connection, call.id, Dict{String, Any}(
@@ -275,9 +271,9 @@ Handle a `notifications/cancelled` message. It is ignored if there is no such ca
 the call may have finished while the message was on its way.
 """
 function cancel_call(connection::Connection, params)
-    params isa AbstractDict || return
+    params isa Dict{String, Any} || return
     id = get(params, "requestId", nothing)
-    is_request_id(id) || return
+    id isa RequestId || return
     calls = @lock connection.calls_lock filter(c -> c.id == id, collect(keys(connection.calls)))
     for call in calls
         cancel!(call) && @info "The client cancelled a tool call" id reason=get(params, "reason", nothing)
@@ -293,8 +289,6 @@ function cancel_all_calls(connection::Connection)
     foreach(wait, values(calls))
 end
 
-is_request_id(id)::Bool = id isa RequestId && !(id isa Bool)
-
 """
     handle_line(connection::Connection, line::String)
 
@@ -307,14 +301,14 @@ function handle_line(connection::Connection, line::String)::Nothing
     try
         message = try
             isvalid(line) || error("invalid UTF-8")
-            JSON.parse(line)
+            JSON.parse(line; dicttype=Dict{String, Any})
         catch
             throw(RPCError(PARSE_ERROR, "Parse error"))
         end
-        message isa AbstractDict || throw(RPCError(INVALID_REQUEST, "Invalid request"))
+        message isa Dict{String, Any} || throw(RPCError(INVALID_REQUEST, "Invalid request"))
         # Get the id first, so that errors about the rest of the message can include it.
         has_id = haskey(message, "id")
-        if has_id && is_request_id(message["id"])
+        if has_id && message["id"] isa RequestId
             id = message["id"]
         end
         method = get(message, "method", nothing)
@@ -328,7 +322,7 @@ function handle_line(connection::Connection, line::String)::Nothing
         elseif !has_id
             # This is a notification, which never gets a response.
             method == "notifications/cancelled" && cancel_call(connection, params)
-        elseif !(params isa AbstractDict)
+        elseif !(params isa Dict{String, Any})
             throw(RPCError(INVALID_PARAMS, "params must be an object"))
         elseif method == "tools/call"
             start_call(connection, id, params)

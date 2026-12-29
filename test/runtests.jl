@@ -803,6 +803,9 @@ end
 
     @testset "requests" begin
         @test request("ping"; id="string-id")["result"] == Dict()
+        for id in (typemin(Int64), typemax(Int64))
+            @test request("ping"; id)["id"] == id
+        end
         @test !haskey(request("tools/list")["result"], "nextCursor")
         tools = request("tools/list")["result"]["tools"]
         @test all(t -> t["annotations"] == Dict("readOnlyHint" => false), tools)
@@ -836,7 +839,7 @@ end
         @test tool_result(call("throws", Dict())) == (true, "Error: oops")
         @test tool_result(call("echo", Dict())) == (true, "Error: missing required argument: text")
         @test tool_result(call("echo", Dict("text" => "a", "txet" => "b"))) == (true, "Error: unknown argument: txet")
-        for (name, value) in ("text" => 5, "text" => nothing, "n" => "1", "n" => true)
+        for (name, value) in ("text" => 5, "text" => nothing, "n" => "1", "n" => true, "n" => big(2)^63)
             r = tool_result(call("echo", merge(Dict{String,Any}("text" => "a"), Dict(name => value))))
             @test r[1]
             @test startswith(r[2], "Error: wrong type for argument $(name)")
@@ -870,6 +873,7 @@ end
                 ("""{"jsonrpc":"2.0","id":null,"method":"ping"}""", MCP.INVALID_REQUEST, nothing),
                 ("""{"jsonrpc":"2.0","id":true,"method":"ping"}""", MCP.INVALID_REQUEST, nothing),
                 ("""{"jsonrpc":"2.0","id":1.5,"method":"ping"}""", MCP.INVALID_REQUEST, nothing),
+                ("""{"jsonrpc":"2.0","id":9223372036854775808,"method":"ping"}""", MCP.INVALID_REQUEST, nothing),
                 ("""{"jsonrpc":"2.0","id":"a","method":2}""", MCP.INVALID_REQUEST, "a"),
                 ("""{"jsonrpc":"2.0","id":1}""", MCP.INVALID_REQUEST, 1),
             )
