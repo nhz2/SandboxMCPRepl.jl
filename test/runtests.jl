@@ -593,7 +593,9 @@ function handler_result(code; session=nothing, kwargs...)
         close_session("temp")
     end
 end
-handler_eval(code; kwargs...) = handler_result(code; kwargs...).text
+# The first eval in a session with an env_path has this note if Revise isn't installed.
+without_revise_note(text) = replace(text, "\n--- STDERR ---\nRevise unavailable\n" => "")
+handler_eval(code; kwargs...) = without_revise_note(handler_result(code; kwargs...).text)
 restart(name) = finished(julia_restart_handler(Dict{String,Any}("session" => full_name(name)), MCP.Call(1)))
 close_session(name) = finished(julia_close_session_handler(Dict{String,Any}("session" => full_name(name)), MCP.Call(1)))
 list_sessions() = julia_list_sessions_handler(Dict{String,Any}(), MCP.Call(1)).text
@@ -844,7 +846,8 @@ end
         @test isempty(SESSIONS)
 
         # Options are applied
-        @test !create_session("opts"; threads="3", env_vars=Dict("MY_TEST_VAR" => "a=b", "JULIA_LOAD_PATH" => "@:@stdlib")).is_error
+        load_path = Sys.iswindows() ? "@;@stdlib" : "@:@stdlib"
+        @test !create_session("opts"; threads="3", env_vars=Dict("MY_TEST_VAR" => "a=b", "JULIA_LOAD_PATH" => load_path)).is_error
         options = "(Threads.nthreads(), ENV[\"MY_TEST_VAR\"], LOAD_PATH)"
         expected = "(3, \"a=b\", [\"@\", \"@stdlib\"])"
         @test startswith(handler_eval(options; session="opts"), expected)
@@ -1372,7 +1375,7 @@ end
 end
 
 Sys.isunix() && @testset "cancel julia_eval" begin
-    text(r) = r["result"]["content"][1]["text"]
+    text(r) = without_revise_note(r["result"]["content"][1]["text"])
     dir = mktempdir()
     logs = mktempdir()
     # Code that writes the pid of the worker to a file, and then runs `code`
@@ -1434,6 +1437,10 @@ Sys.isunix() && @testset "cancel julia_eval" begin
             s.cancel(21)
             s.call(22, "julia_eval"; code="2", session="s-1")
             r = s.next()
+            if r["id"] == 21 # The worker started so fast that the eval finished before the cancel
+                @test text(r) == "1"
+                r = s.next()
+            end
             @test r["id"] == 22
             @test text(r) == "2"
         end
@@ -1466,7 +1473,7 @@ Sys.isunix() && @testset "cancel just as julia_eval finishes" begin
             @test !haskey(responses, r["id"])
             responses[r["id"]] = r
         end
-        text(id) = responses[id]["result"]["content"][1]["text"]
+        text(id) = without_revise_note(responses[id]["result"]["content"][1]["text"])
         z = 0 # The value of `z` in the session, or 0 if there is no session
         for i in 1:40
             s.call(i, "julia_eval"; code="z = (@isdefined(z) ? z : 0) + 1; sleep(0.02); z", session="s-1")
