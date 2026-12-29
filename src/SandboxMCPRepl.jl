@@ -263,8 +263,6 @@ function create_mcp_server()
             MCP.Tool(
                 name = "julia_eval",
                 description = """
-                ALWAYS use this tool to run Julia code. NEVER run julia via command line.
-
                 Runs code in a session created with julia_create_session. State is preserved between calls.
                 If a call times out or is cancelled, the session's Julia process is stopped and all of its state is lost.
                 Use `@doc` to read docstrings, e.g. `@doc sort`.
