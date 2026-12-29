@@ -1046,7 +1046,6 @@ end
         @test r["protocolVersion"] == first(MCP.PROTOCOL_VERSIONS)
         @test r["serverInfo"] == Dict("name" => "test", "version" => "1.2.3")
         @test r["capabilities"] == Dict("tools" => Dict())
-        @test !haskey(r, "instructions")
     end
 
     @testset "requests" begin
@@ -1342,7 +1341,6 @@ end
         responses = [s.next() for i in 1:4]
         @test [r["id"] for r in responses] == 1:4
         @test responses[1]["result"]["serverInfo"]["version"] == THIS_PACKAGE_VERSION
-        @test contains(responses[1]["result"]["instructions"], "`agent-depot`")
         tools = responses[2]["result"]["tools"]
         @test [t["name"] for t in tools] == ["julia_create_session", "julia_eval", "julia_restart", "julia_close_session", "julia_list_sessions"]
         @test [t["annotations"]["readOnlyHint"] for t in tools] == [false, false, false, false, true]

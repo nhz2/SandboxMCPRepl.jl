@@ -132,7 +132,6 @@ end
 Base.@kwdef struct Server
     name::String
     version::String
-    instructions::String = "" # tells the AI model how to use the server
     tools::Vector{Tool}
 end
 
@@ -202,13 +201,11 @@ Answer any request except for `tools/call`.
 function request_result(server::Server, method::String, params::Dict{String, Any})::Dict{String, Any}
     if method == "initialize"
         requested = get(params, "protocolVersion", nothing)
-        result = Dict{String, Any}(
+        Dict{String, Any}(
             "protocolVersion" => requested in PROTOCOL_VERSIONS ? requested : first(PROTOCOL_VERSIONS),
             "capabilities" => Dict{String, Any}("tools" => Dict{String, Any}()),
             "serverInfo" => Dict{String, Any}("name" => server.name, "version" => server.version),
         )
-        isempty(server.instructions) || (result["instructions"] = server.instructions)
-        result
     elseif method == "ping"
         Dict{String, Any}()
     elseif method == "tools/list"

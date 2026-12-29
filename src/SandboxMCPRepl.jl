@@ -218,10 +218,6 @@ function create_mcp_server()
     MCP.Server(
         name = "SandboxMCPRepl.jl",
         version = THIS_PACKAGE_VERSION,
-        instructions = """
-        Julia runs in a sandbox with its own /tmp, so it can't see files in your scratch directory.
-        Save scratch files that Julia reads or writes in the `agent-depot` directory of the project instead.
-        """,
         tools = [
             MCP.Tool(
                 name = "julia_create_session",
@@ -230,6 +226,8 @@ function create_mcp_server()
                 A number is added to the name to make it unique, for example "fix-parser-tests-1". Always use the name that is returned.
 
                 The working directory of a new session is the root of the workspace, not env_path.
+                Julia runs in a sandbox with its own /tmp, so it can't see files in your scratch directory. Save scratch files that Julia reads or writes in the `agent-depot` directory of the workspace instead.
+
                 Sessions are shared by all agents using this server, so any agent can use a session if it knows the name.
                 Calls to the same session run one at a time. To work in parallel, each agent should create its own session, with a specific name like "fix-parser-tests".
                 Don't change the packages of the same environment from two sessions at the same time, because one of the changes can be lost.
