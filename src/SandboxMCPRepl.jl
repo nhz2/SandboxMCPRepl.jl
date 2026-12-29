@@ -8,7 +8,7 @@ struct VersionRequested <: Exception end
 const MAX_CODE_SIZE = 2^23
 const MAX_READ_PACKET_SIZE = 2^23
 const MAX_TIMEOUT = 1e6 # seconds
-const DEFAULT_OUT_LIMIT = 20000
+const DEFAULT_OUT_LIMIT = 10_000
 const THIS_PACKAGE_VERSION::String = string(pkgversion(@__MODULE__))
 
 include("MCP.jl")
@@ -31,7 +31,7 @@ Usage: sandbox-mcp-repl [julia_launcher_args...] -- [options] [-- worker_julia_c
 Options:
     --env=KEY=VALUE               Environment variable passed to worker sessions. Can be repeated.
     --log-dir=PATH                Directory where logs of named-session inputs and outputs are saved. If empty or unset, no logs are saved.
-    --out-limit=BYTES             About half the max bytes of output before truncation (default: 20,000).
+    --out-limit=BYTES             Max bytes to keep from the start and from the end of stdout, and of stderr (default: 10,000).
     --workspace=PATH              Input relative paths are relative to this directory.
     --version, -v                 Show version and exit.
     --help, -h                    Show this message and exit.

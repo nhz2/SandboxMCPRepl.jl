@@ -105,7 +105,7 @@ end
             # The server may have a limit, but has to say so instead of hanging.
             @test !isempty(output(eval_code(client, code_with(16 * 2^20))))
 
-            # The default limit is about 20,000 bytes on each side of the cut.
+            # The default limit is about 10,000 bytes on each side of the cut.
             # Two-byte characters after a single byte make it likely to cut through one.
             long = output(eval_code(client, "print('a', 'é'^1_000_000)"))
             @test 10_000 < ncodeunits(long) < 100_000

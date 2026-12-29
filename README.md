@@ -71,7 +71,7 @@ Start a new Codex thread after installing the plugin so the Julia MCP tools are 
 ```text
 --env=KEY=VALUE               Environment variable passed to worker sessions. Can be repeated.
 --log-dir=PATH                Directory where logs of named-session inputs and outputs are saved. If empty or unset, no logs are saved.
---out-limit=BYTES             About half the max bytes of output before truncation (default: 20,000).
+--out-limit=BYTES             Max bytes to keep from the start and from the end of stdout, and of stderr (default: 10,000).
 --workspace=PATH              Input relative paths are relative to this directory.
 --version, -v                 Show version and exit.
 --help, -h                    Show this message and exit.
