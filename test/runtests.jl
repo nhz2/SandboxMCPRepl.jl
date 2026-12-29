@@ -136,6 +136,13 @@ end
     @test contains(log_string(r), "x")
 end
 @testset "JuliaSession" begin
+    # Start a worker and wait until it is ready, so that the time it needs to start, for
+    # example to load Revise, doesn't count towards the short timeouts in these tests.
+    function start_worker!(x)
+        reset_session!(x)
+        eval_session!(x, "1", time_ns()+600*10^9, 2000)
+    end
+
     # Default session with a temp environment
     x = JuliaSession()
     try
@@ -145,14 +152,14 @@ end
         @test !r.worker_died
 
         # timeout with sleep
-        reset_session!(x)
+        start_worker!(x)
         r = eval_session!(x, "print(2); sleep(100)", time_ns()+1*10^9, 2000)
         @test nice_string(r.out) == "2"
         @test r.worker_died
         @test r.timed_out
 
         # timeout with math loop
-        reset_session!(x)
+        start_worker!(x)
         r = eval_session!(x, """
             function foo(x, n)
                 print(2)
@@ -168,7 +175,7 @@ end
         @test r.timed_out
 
         # timeout with infinite printing loop
-        reset_session!(x)
+        start_worker!(x)
         r = eval_session!(x, """
             function foo(n)
                 for i in 1:n
@@ -238,13 +245,12 @@ end
         @test !r.worker_died
 
         # undef var error
-        # For some reason this doesn't have regular stack trace.
+        # Before Julia 1.14 this doesn't have a stack trace.
         reset_session!(x)
         r = eval_session!(x, """
             eror
         """, time_ns()+500*10^9, 2000)
         @test startswith(nice_string(r.out),"\nERROR: LoadError: UndefVarError: `eror` not defined in `Main`\n")
-        @test !contains(nice_string(r.out), "Stacktrace:")
         @test !r.worker_died
 
         # Custom error display
@@ -706,7 +712,10 @@ end
         @testset "timeout kills long-running eval" begin
             apply_config!(parse_args(String[]))
 
-            result = handler_result("print(\"before\"); sleep(1000)"; timeout=2.0)
+            create_session("s")
+            handler_eval("1"; session="s") # Wait for Julia to start
+            result = handler_result("print(\"before\"); sleep(1000)"; session="s", timeout=2.0)
+            close_session("s")
             @test contains(result.text, "before")
             @test contains(result.text, "TIMED OUT")
             @test result.is_error
