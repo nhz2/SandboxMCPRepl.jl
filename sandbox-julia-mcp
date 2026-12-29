@@ -10,7 +10,11 @@ set -euo pipefail
 # script.
 #
 # Environment variables:
-#   SANDBOX_JULIA_MCP_JULIA   Julia executable (default: `julia` from PATH).
+#   SANDBOX_JULIA_MCP_JULIA     Julia executable (default: `julia` from PATH).
+#   SANDBOX_JULIA_MCP_SCRATCH   Extra directory the sandbox gets read-write
+#                               access to. Defaults to the folder containing
+#                               Claude Code's scratchpads when started by
+#                               Claude Code. Set to empty to disable.
 
 if [ $# -lt 1 ]; then
   echo "usage: sandbox-julia-mcp <workspace>" >&2
@@ -51,6 +55,33 @@ for dev in /dev/nvidiactl /dev/nvidia-uvm /dev/nvidia-uvm-tools /dev/nvidia-caps
   [ -e "$dev" ] && gpu_binds+=(--dev-bind "$dev" "$dev")
 done
 
+# Claude Code gives each session a scratchpad directory at
+# /tmp/claude-$UID/s/<id>/scratchpad. The id isn't available here, and it can
+# change while this server is running, so bind the parent of all of them. Don't
+# bind all of /tmp/claude-$UID: it also has git configs and task outputs that
+# Claude Code uses outside of the sandbox.
+scratch_binds=()
+if [ -n "${SANDBOX_JULIA_MCP_SCRATCH+set}" ]; then
+  if [ -n "$SANDBOX_JULIA_MCP_SCRATCH" ]; then
+    scratch=$(realpath -e -- "$SANDBOX_JULIA_MCP_SCRATCH") || {
+      echo "sandbox-julia-mcp: SANDBOX_JULIA_MCP_SCRATCH directory '$SANDBOX_JULIA_MCP_SCRATCH' not found." >&2
+      exit 1
+    }
+    scratch_binds=(--bind "$scratch" "$scratch")
+  fi
+elif [ -n "${CLAUDE_PROJECT_DIR:-}" ]; then
+  claude_tmp=${CLAUDE_CODE_TMPDIR:-/tmp}/claude-$(id -u)
+  scratch=$claude_tmp/s
+  # Claude Code may not have created the directory yet.
+  (umask 077 && mkdir -p -- "$scratch") 2>/dev/null || true
+  # /tmp is shared, so ignore directories controlled by other users.
+  if [ -d "$scratch" ] && [ -O "$claude_tmp" ] && [ ! -L "$claude_tmp" ] && [ -O "$scratch" ] && [ ! -L "$scratch" ]; then
+    scratch_binds=(--bind "$scratch" "$scratch")
+  else
+    echo "sandbox-julia-mcp: not sharing scratch directory '$scratch' with the sandbox." >&2
+  fi
+fi
+
 # Do not `exec` this: `--die-with-parent` is prctl(PR_SET_PDEATHSIG), which the
 # kernel delivers when the parent *thread* exits, not when the parent process
 # exits. Keeping this shell in between gives the sandbox a single-threaded
@@ -75,6 +106,7 @@ bwrap \
   --ro-bind-try "$HOME/bin" "$HOME/bin" \
   --ro-bind-try "$HOME/.local/bin" "$HOME/.local/bin" \
   --ro-bind-try "$HOME/packages" "$HOME/packages" \
+  "${scratch_binds[@]}" \
   --bind "$workspace" "$workspace" \
   --chdir "$workspace" \
   --unshare-all \
