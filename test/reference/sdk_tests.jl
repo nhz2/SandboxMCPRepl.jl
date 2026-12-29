@@ -38,7 +38,7 @@ end
             tools = Dict(pyconvert(String, tool.name) => tool for tool in listing.tools)
             @test keys(tools) == Set(["julia_create_session", "julia_eval", "julia_restart",
                                      "julia_close_session", "julia_list_sessions"])
-            required = Dict("julia_create_session" => ["name"], "julia_eval" => ["code"],
+            required = Dict("julia_create_session" => ["name"], "julia_eval" => ["code", "session"],
                             "julia_restart" => ["session"], "julia_close_session" => ["session"])
             for (name, tool) in tools
                 @test occursin(r"^[A-Za-z0-9_.-]{1,128}$", name)
@@ -65,7 +65,7 @@ end
             @test occursin(session, output(call_tool(client, "julia_list_sessions")))
         end
 
-        @testset "eval without a project keeps nothing" begin
+        @testset "sessions don't share state" begin
             @test !is_error(eval_code(client, "x = 1"))
             @test occursin("x defined: false", output(eval_code(client, print_defined("x"))))
         end
@@ -151,6 +151,8 @@ end
                 @test is_error(result)
                 @test !isempty(output(result))
             end
+            @test is_error(call_tool(client, "julia_eval"; code = "1"))
+            @test is_error(call_tool(client, "julia_eval"; code = "1", session = "no-such-session"))
             @test is_error(call_tool(client, "julia_restart"))
             @test is_error(call_tool(client, "julia_list_sessions"; session))
         end
@@ -173,8 +175,7 @@ end
 
         @testset "each request gets its own answer" begin
             evals = map(1:6) do i
-                arguments = isodd(i) ? (; session = new_session(client)) : (;)
-                start_eval(client, "println(\"this is \", $i)"; arguments...)
+                start_eval(client, "println(\"this is \", $i)")
             end
             for (i, eval) in enumerate(evals)
                 @test occursin("this is $i", output(finish(eval)))

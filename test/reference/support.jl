@@ -165,20 +165,22 @@ call(client::Client, method::Symbol, args...; options...) =
 call_tool(client::Client, name; arguments...) =
     call(client, :call_tool, name, pydict(; arguments...))
 
-start_eval(client::Client, code; arguments...) =
-    start(client, :call_tool, "julia_eval", pydict(; code, arguments...))
+# Without a `session`, these use a new one.
+start_eval(client::Client, code; session = new_session(client), arguments...) =
+    start(client, :call_tool, "julia_eval", pydict(; code, session, arguments...))
 
 eval_code(client::Client, code; arguments...) = finish(start_eval(client, code; arguments...))
 
-# Sessions have to be created before they can be used, and need different names.
-const SESSION_COUNT = Ref(0)
-new_session_options() = (; name = "session-$(SESSION_COUNT[] += 1)", env_path = mktempdir())
+# Sessions have to be created before they can be used. The server decides the exact name.
+new_session_options() = (; name = "reference", env_path = mktempdir())
+session_name(text) = match(r"\"(reference.*?)\"", text)[1]
 
 "Create a session with its own project and return its name."
 function new_session(client::Client)
     options = new_session_options()
-    @test !is_error(call_tool(client, "julia_create_session"; options...))
-    return options.name
+    result = call_tool(client, "julia_create_session"; options...)
+    @test !is_error(result)
+    return session_name(output(result))
 end
 
 is_error(result::Py) = pyconvert(Bool, result.is_error)
@@ -238,8 +240,9 @@ request_eval(server::RawServer, id, code; arguments...) =
 function new_session(server::RawServer, id)
     options = new_session_options()
     request(server, id, "tools/call"; name = "julia_create_session", arguments = pydict(; options...))
-    @test !is_tool_error(receive_answer(server, id))
-    return options.name
+    answer = receive_answer(server, id)
+    @test !is_tool_error(answer)
+    return session_name(tool_output(answer))
 end
 
 cancel(server::RawServer, id) =

@@ -12,17 +12,16 @@ Requires Julia ≥1.12 and bubblewrap (`bwrap`) for a sandbox.
 
 ## Tools
 
-- **julia_create_session(name, env_path?, mode?, threads?, env_vars?)** — create a named session. Julia starts on the first `julia_eval` call.
+- **julia_create_session(name, env_path?, threads?, env_vars?)** — create a named session and return its name, which is `name` with a number added to make it unique, for example `fix-parser-1`. Julia starts on the first `julia_eval` call.
   - `env_path` sets the Julia project directory (omit for a temporary environment).
-  - `mode` is `"persistent"` (default) to preserve state between calls, or `"scratch"` to run every call in a new Julia process with the same options.
   - `threads` is the value of Julia's `--threads` option, for example `"4"` or `"auto"`.
   - `env_vars` is an object of environment variables to set in the session.
-- **julia_eval(code, session?, timeout?)** — execute Julia code in a session. Omit `session` for a one-shot call in a new process with a temporary environment. `timeout` defaults to 600s. If a call times out or is cancelled, the Julia process is stopped and its state is lost. `code` can be at most 8 MiB.
+- **julia_eval(code, session, timeout?)** — execute Julia code in a session. `timeout` defaults to 600s. If a call times out or is cancelled, the Julia process is stopped and its state is lost. `code` can be at most 8 MiB.
 - **julia_restart(session)** — stop the Julia process of a session, even if it is running code. A fresh process with the same options is started on the next `julia_eval` call.
 - **julia_close_session(session)** — stop a session and remove its name.
 - **julia_list_sessions** — list sessions with their status and options.
 
-All agents using the same server, including subagents, share the sessions by name. Different sessions run at the same time. Calls to the same persistent session run one at a time, in the order they were sent, and calls to a scratch session can run at the same time. There is no limit on the number of sessions, and each persistent session keeps a Julia process running until it is closed.
+All agents using the same server, including subagents, share the sessions by name. Different sessions run at the same time. Calls to the same session run one at a time, in the order they were sent. There is no limit on the number of sessions, and each one keeps a Julia process running until it is closed.
 
 ## Security
 
@@ -34,7 +33,7 @@ All agents using the same server, including subagents, share the sessions by nam
 - Read and change the scratchpads of all your Claude Code sessions, including those of other projects. `SANDBOX_JULIA_MCP_SCRATCH` can turn this off, see below.
 - Use the GPU devices directly.
 
-The code and output of named sessions are saved as plain text in `agent-logs`.
+The code and output of all sessions are saved as plain text in `agent-logs`.
 
 ## Installation
 
@@ -71,7 +70,7 @@ Start a new Codex thread after installing the plugin so the Julia MCP tools are 
 
 ```text
 --env=KEY=VALUE               Environment variable passed to worker sessions. Can be repeated.
---log-dir=PATH                Directory where logs of named-session inputs and outputs are saved. If empty or unset, no logs are saved. One-shot calls without a session are never logged.
+--log-dir=PATH                Directory where logs of named-session inputs and outputs are saved. If empty or unset, no logs are saved.
 --out-limit=BYTES             About half the max bytes of output before truncation (default: 20,000).
 --workspace=PATH              Input relative paths are relative to this directory.
 --version, -v                 Show version and exit.

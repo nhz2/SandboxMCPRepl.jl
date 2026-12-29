@@ -30,7 +30,7 @@ Usage: sandbox-mcp-repl [julia_launcher_args...] -- [options] [-- worker_julia_c
 
 Options:
     --env=KEY=VALUE               Environment variable passed to worker sessions. Can be repeated.
-    --log-dir=PATH                Directory where logs of named-session inputs and outputs are saved. If empty or unset, no logs are saved. One-shot calls without a session are never logged.
+    --log-dir=PATH                Directory where logs of named-session inputs and outputs are saved. If empty or unset, no logs are saved.
     --out-limit=BYTES             About half the max bytes of output before truncation (default: 20,000).
     --workspace=PATH              Input relative paths are relative to this directory.
     --version, -v                 Show version and exit.
@@ -130,14 +130,10 @@ end
 
 function julia_create_session_handler(params, call::MCP.Call)::MCP.ToolResult
     name::String = params["name"]
-    mode::String = params["mode"]
     env_path::String = params["env_path"]
     threads::String = params["threads"]
     if !occursin(SESSION_NAME_REGEX, name)
         return tool_error("invalid session name $(repr(name)). Use up to 64 letters, digits, '.', '_', or '-', starting with a letter or digit.")
-    end
-    if mode ∉ ("persistent", "scratch")
-        return tool_error("mode must be \"persistent\" or \"scratch\", got $(repr(mode))")
     end
     if !isempty(env_path)
         env_path = abspath(env_path)
@@ -148,9 +144,6 @@ function julia_create_session_handler(params, call::MCP.Call)::MCP.ToolResult
     if !isempty(threads) && !occursin(THREADS_REGEX, threads)
         return tool_error("invalid threads $(repr(threads)). Examples: \"4\", \"auto\", \"4,1\"")
     end
-    if haskey(SESSIONS, name)
-        return tool_error("session $(repr(name)) already exists ($(describe(SESSIONS[name]))). Use another name, unless you want to share that session.")
-    end
     env_vars = Dict{String, String}()
     for (key, value) in params["env_vars"]
         if isempty(key) || contains(key, '=') || contains(key, '\0') || !(value isa String) || contains(value, '\0')
@@ -158,8 +151,11 @@ function julia_create_session_handler(params, call::MCP.Call)::MCP.ToolResult
         end
         env_vars[key] = value
     end
+    # Agents may well think of the same name, so add a number to make it unique. Numbers aren't
+    # reused, so the name of a closed session never refers to a newer one.
+    name = "$(name)-$(SESSION_COUNT[] += 1)"
     log_path = isempty(LOG_DIR[]) ? "" : gen_log_path(LOG_DIR[], name)
-    session = NamedSession(; name, scratch = mode == "scratch", env_path, threads, env_vars, log_path)
+    session = NamedSession(; name, env_path, threads, env_vars, log_path)
     SESSIONS[name] = session
     write_log(session, "# Session created name=$(name) $(describe(session))\n")
     MCP.ToolResult("Created session $(repr(name)) ($(describe(session))). Julia starts on the first julia_eval call.", false)
@@ -176,9 +172,8 @@ function julia_eval_handler(params, call::MCP.Call)::Union{MCP.ToolResult, Chann
     if !(0 < timeout ≤ MAX_TIMEOUT)
         return tool_error("timeout must be more than 0 and at most $(MAX_TIMEOUT) seconds")
     end
-    session = isempty(name) ? NamedSession(; scratch=true) : get(SESSIONS, name, nothing)
-    isnothing(session) && return unknown_session(name)
-    start_eval!(session, code, timeout, call)
+    haskey(SESSIONS, name) || return unknown_session(name)
+    start_eval!(SESSIONS[name], code, timeout, call)
 end
 
 function julia_restart_handler(params, call::MCP.Call)::Union{MCP.ToolResult, Task}
@@ -186,7 +181,7 @@ function julia_restart_handler(params, call::MCP.Call)::Union{MCP.ToolResult, Ta
     haskey(SESSIONS, name) || return unknown_session(name)
     stopping = stop!(SESSIONS[name])
     Threads.@spawn begin
-        foreach(wait, stopping)
+        wait(stopping)
         MCP.ToolResult("Session restarted. A fresh Julia process will start on the next julia_eval call.", false)
     end
 end
@@ -196,7 +191,7 @@ function julia_close_session_handler(params, call::MCP.Call)::Union{MCP.ToolResu
     haskey(SESSIONS, name) || return unknown_session(name)
     stopping = stop!(pop!(SESSIONS, name))
     Threads.@spawn begin
-        foreach(wait, stopping)
+        wait(stopping)
         MCP.ToolResult("Session $(repr(name)) closed.", false)
     end
 end
@@ -228,9 +223,10 @@ function create_mcp_server()
                 name = "julia_create_session",
                 description = """
                 Create a named Julia session to use with julia_eval.
+                A number is added to the name to make it unique, for example "fix-parser-tests-1". Always use the name that is returned.
 
                 Sessions are shared by all agents using this server, so any agent can use a session if it knows the name.
-                Calls to the same persistent session run one at a time. To work in parallel, each agent should create its own session, with a specific name like "fix-parser-tests".
+                Calls to the same session run one at a time. To work in parallel, each agent should create its own session, with a specific name like "fix-parser-tests".
                 Don't change the packages of the same environment from two sessions at the same time, because one of the changes can be lost.
                 Close sessions that are no longer needed with julia_close_session.
                 """,
@@ -238,7 +234,7 @@ function create_mcp_server()
                     MCP.ToolParameter(
                         name = "name",
                         type = "string",
-                        description = "Unique session name: letters, digits, '.', '_', and '-'.",
+                        description = "Name for the session: letters, digits, '.', '_', and '-'.",
                         required = true,
                     ),
                     MCP.ToolParameter(
@@ -246,13 +242,6 @@ function create_mcp_server()
                         type = "string",
                         description = "Julia project directory path. If testing specify the test directory. Omit for a temporary environment.",
                         default = "",
-                    ),
-                    MCP.ToolParameter(
-                        name = "mode",
-                        type = "string",
-                        description = "persistent: state is preserved between calls. scratch: every call starts in a new Julia process with these options, which is slower, but calls are independent and can run at the same time.",
-                        default = "persistent",
-                        schema = Dict("enum" => ["persistent", "scratch"]),
                     ),
                     MCP.ToolParameter(
                         name = "threads",
@@ -275,8 +264,7 @@ function create_mcp_server()
                 description = """
                 ALWAYS use this tool to run Julia code. NEVER run julia via command line.
 
-                Runs code in a session created with julia_create_session. Persistent sessions preserve state between calls.
-                Omit session for a one-shot call in a new Julia process with a temporary environment.
+                Runs code in a session created with julia_create_session. State is preserved between calls.
                 If a call times out or is cancelled, the session's Julia process is stopped and all of its state is lost.
                 Use `@doc` to read docstrings, e.g. `@doc sort`.
                 """,
@@ -291,7 +279,7 @@ function create_mcp_server()
                         name = "session",
                         type = "string",
                         description = "Name of the session to run in.",
-                        default = "",
+                        required = true,
                     ),
                     MCP.ToolParameter(
                         name = "timeout",
@@ -308,7 +296,7 @@ function create_mcp_server()
                 Restart a Julia session, clearing session state but keeping its options. Also stops code that is still running in the session.
 
                 IMPORTANT: Restarting is slow and loses all session state. Very rarely needed.
-                Revise.jl is loaded automatically in persistent sessions with an env_path, so code changes to loaded packages are picked up without restarting.
+                Revise.jl is loaded automatically in sessions with an env_path, so code changes to loaded packages are picked up without restarting.
                 Only restart as a last resort when the session is truly broken, or code changes that Revise cannot fix.
                 Do NOT restart just because source files were edited between script or test runs — Revise picks up those changes automatically.
                 """,

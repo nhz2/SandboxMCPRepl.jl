@@ -30,61 +30,45 @@ end
 
 """
 A session made by `julia_create_session`.
-
-- Persistent: one runner is kept between calls, so calls run one at a time.
-- Scratch: every call gets its own runner, so calls can run at the same time.
 """
-Base.@kwdef struct NamedSession
-    name::String = "" # empty for a one-shot call without a session
-    scratch::Bool = false
-    env_path::String = "" # absolute path, or empty for a temporary environment
-    threads::String = "" # empty for the default
-    env_vars::Dict{String, String} = Dict{String, String}()
-    log_path::String = "" # empty if the session isn't logged
-    runners::Vector{Runner} = Runner[] # at most one if persistent
+Base.@kwdef mutable struct NamedSession
+    const name::String
+    const env_path::String = "" # absolute path, or empty for a temporary environment
+    const threads::String = "" # empty for the default
+    const env_vars::Dict{String, String} = Dict{String, String}()
+    const log_path::String = "" # empty if the session isn't logged
+    runner::Union{Runner, Nothing} = nothing # `nothing` until the first eval
 end
 
-# This and the `runners` of each session are only used by the tool handlers, which the server
+# This and the `runner` of each session are only used by the tool handlers, which the server
 # calls one at a time. So they don't need a lock, but the tasks of the runners can't use them.
 const SESSIONS = Dict{String, NamedSession}()
+const SESSION_COUNT = Ref(0) # how many sessions were created, including closed ones
 
 function describe(s::NamedSession)::String
-    parts = [
-        s.scratch ? "scratch" : "persistent",
-        "env_path=" * (isempty(s.env_path) ? "(temporary)" : repr(s.env_path)),
-    ]
+    parts = ["env_path=" * (isempty(s.env_path) ? "(temporary)" : repr(s.env_path))]
     isempty(s.threads) || push!(parts, "threads=$(s.threads)")
     # Values may be sensitive, so only show the names.
     isempty(s.env_vars) || push!(parts, "env_vars=[$(join(sort!(collect(keys(s.env_vars))), ", "))]")
     join(parts, ", ")
 end
 
-is_busy(runner::Runner)::Bool = isready(runner.jobs) || (@atomic runner.status) === :busy
-
 function status(s::NamedSession)::String
-    if s.scratch
-        n = count(is_busy, s.runners)
-        n == 0 ? "ready" : "running $(n) call(s)"
-    elseif isempty(s.runners)
-        "not started"
-    else
-        runner = only(s.runners)
-        is_busy(runner) ? "busy" : (@atomic runner.status) === :idle ? "idle" : "not started"
-    end
+    runner = s.runner
+    isnothing(runner) && return "not started"
+    isready(runner.jobs) && return "busy"
+    replace(string(@atomic runner.status), '_' => ' ')
 end
 
 """
     start_eval!(s::NamedSession, code::String, timeout, call::MCP.Call)::Channel{MCP.ToolResult}
 
-Give `code` to a runner of the session. The result will be put in the returned channel.
+Give `code` to the runner of the session. The result will be put in the returned channel.
 """
 function start_eval!(s::NamedSession, code::String, timeout, call::MCP.Call)::Channel{MCP.ToolResult}
-    filter!(r -> isopen(r.jobs), s.runners) # Remove scratch runners that are done
-    if s.scratch || isempty(s.runners)
-        runner = Runner()
-        runner.task = Threads.@spawn run_jobs!(runner, s)
-        bind(runner.jobs, runner.task)
-        push!(s.runners, runner)
+    runner = s.runner
+    if isnothing(runner)
+        runner = s.runner = start_runner(s)
     end
     job = EvalJob(code, timeout, call)
     # Waiting doesn't use up the time limit of the code, because running out of that kills
@@ -94,15 +78,21 @@ function start_eval!(s::NamedSession, code::String, timeout, call::MCP.Call)::Ch
             put!(job.result, tool_error("session $(repr(s.name)) is still busy with other calls after waiting $(timeout) seconds. The code was not run. Use a different session to work in parallel."))
         end
     end
-    put!(last(s.runners).jobs, job)
+    put!(runner.jobs, job)
     job.result
+end
+
+function start_runner(s::NamedSession)::Runner
+    runner = Runner()
+    runner.task = Threads.@spawn run_jobs!(runner, s)
+    bind(runner.jobs, runner.task)
+    runner
 end
 
 # The task of a runner
 function run_jobs!(runner::Runner, s::NamedSession)
     worker = JuliaSession(;
-        # Revise is useless in a worker that only runs one call.
-        use_revise = !s.scratch && !isempty(s.env_path),
+        use_revise = !isempty(s.env_path),
         project_path = isempty(s.env_path) ? nothing : s.env_path,
         worker_env = merge(WORKER_ENV, s.env_vars),
         # The last --threads option wins.
@@ -120,10 +110,8 @@ function run_jobs!(runner::Runner, s::NamedSession)
             clean_up_session!(worker)
             CapturedException(e, catch_backtrace())
         end
-        s.scratch && clean_up_session!(worker)
         @atomic runner.status = worker.working ? :idle : :not_started
         result isa MCP.ToolResult ? put!(job.result, result) : close(job.result, result)
-        s.scratch && break
     end
     clean_up_session!(worker)
 end
@@ -134,7 +122,7 @@ function run_job!(runner::Runner, s::NamedSession, worker::JuliaSession, job::Ev
     deadline = time_ns() + round(UInt64, job.timeout*1E9)
     if !worker.working
         reset_session!(worker)
-        write_log(s, "# Julia started\n")
+        write_log(s, "# Julia started time=$(Dates.format(Dates.now(), "yyyy-mm-ddTHH:MM:SS")) command=$(Cmd(worker.julia_cmd))\n")
     end
     results = eval_session!(worker, job.code, deadline, OUT_LIMIT[]) do
         MCP.is_cancelled(job.call) || !isopen(runner.jobs)
@@ -156,20 +144,21 @@ function run_job!(runner::Runner, s::NamedSession, worker::JuliaSession, job::Ev
 end
 
 """
-    stop!(s::NamedSession)::Vector{Task}
+    stop!(s::NamedSession)::Task
 
-Stop the session's runners, even if they are running code. New evals get a new runner.
-Returns the tasks to wait for.
+Stop the session's runner, even if it is running code. New evals get a new runner. Returns a
+task that is done when the runner has stopped.
 """
-function stop!(s::NamedSession)::Vector{Task}
-    foreach(r -> close(r.jobs), s.runners)
-    tasks = [r.task for r in s.runners]
-    empty!(s.runners)
-    tasks
+function stop!(s::NamedSession)::Task
+    runner = s.runner
+    isnothing(runner) && return Threads.@spawn nothing
+    s.runner = nothing
+    close(runner.jobs)
+    runner.task
 end
 
 function close_all_sessions()
-    tasks = reduce(vcat, map(stop!, collect(values(SESSIONS))); init=Task[])
+    tasks = map(stop!, collect(values(SESSIONS)))
     empty!(SESSIONS)
     foreach(wait, tasks)
 end
@@ -179,7 +168,6 @@ function write_log(s::NamedSession, text::String)
     isempty(s.log_path) && return
     warn_on_error("write to a session log") do
         mkpath(dirname(s.log_path))
-        # Calls in a scratch session can log at the same time, so write everything at once.
         open(io -> write(io, text), s.log_path; append=true)
     end
 end

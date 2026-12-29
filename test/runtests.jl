@@ -495,29 +495,44 @@ end
     end
 end
 
-# Helpers to call the handlers with defaults
+# Helpers to call the handlers with defaults. The server adds a number to the name of each
+# session. The tests use the name without the number, for the last session with that name.
+FULL_NAMES = Dict{String,String}()
+full_name(name) = get(FULL_NAMES, name, name)
 finished(result) = result isa MCP.ToolResult ? result : fetch(result)
-function create_session(name; mode="persistent", env_path="", threads="", env_vars=Dict{String,Any}())
-    julia_create_session_handler(Dict{String,Any}(
+function create_session(name; env_path="", threads="", env_vars=Dict{String,Any}())
+    result = julia_create_session_handler(Dict{String,Any}(
         "name" => name,
-        "mode" => mode,
         "env_path" => env_path,
         "threads" => threads,
         "env_vars" => env_vars,
     ), MCP.Call(1))
+    if !result.is_error
+        FULL_NAMES[name] = match(r"^Created session \"(.+?)\"", result.text)[1]
+    end
+    result
 end
 # Returns right away, with something to fetch the result from
-function start_eval(code; session="", timeout=600.0)
+function start_eval(code; session, timeout=600.0)
     julia_eval_handler(Dict{String,Any}(
         "code" => code,
-        "session" => session,
+        "session" => full_name(session),
         "timeout" => timeout
     ), MCP.Call(1))
 end
-handler_result(code; kwargs...) = finished(start_eval(code; kwargs...))
+# Uses a new session if there is no `session`
+function handler_result(code; session=nothing, kwargs...)
+    isnothing(session) || return finished(start_eval(code; session, kwargs...))
+    create_session("temp")
+    try
+        finished(start_eval(code; session="temp", kwargs...))
+    finally
+        close_session("temp")
+    end
+end
 handler_eval(code; kwargs...) = handler_result(code; kwargs...).text
-restart(name) = finished(julia_restart_handler(Dict{String,Any}("session" => name), MCP.Call(1)))
-close_session(name) = finished(julia_close_session_handler(Dict{String,Any}("session" => name), MCP.Call(1)))
+restart(name) = finished(julia_restart_handler(Dict{String,Any}("session" => full_name(name)), MCP.Call(1)))
+close_session(name) = finished(julia_close_session_handler(Dict{String,Any}("session" => full_name(name)), MCP.Call(1)))
 list_sessions() = julia_list_sessions_handler(Dict{String,Any}(), MCP.Call(1)).text
 is_error_containing(result, str) = result.is_error && contains(result.text, str)
 
@@ -527,9 +542,9 @@ is_error_containing(result, str) = result.is_error && contains(result.text, str)
 
     env_dir = mktempdir()
     create_session("list-me"; env_path=env_dir, threads="2", env_vars=Dict("SECRET_NAME" => "hidden-value"))
-    create_session("another"; mode="scratch")
+    create_session("another")
     result = list_sessions()
-    @test startswith(result, "Julia sessions:\n  another: ready, scratch, env_path=(temporary)\n  list-me: not started, persistent")
+    @test occursin(r"^Julia sessions:\n  another-\d+: not started, env_path=\(temporary\)\n  list-me-\d+: not started, env_path=", result)
     @test contains(result, repr(env_dir))
     @test contains(result, "threads=2")
     @test contains(result, "SECRET_NAME")
@@ -545,7 +560,7 @@ end
         # Baseline: minimal config
         apply_config!(parse_args(String[]))
 
-        @testset "basic eval (temp session)" begin
+        @testset "basic eval" begin
             result = @test_logs handler_eval("1+1") # Nothing is logged
             @test result == "2"
             @test isempty(SESSIONS)
@@ -616,6 +631,8 @@ end
             @test contains(log_content, "2+2")
             @test contains(log_content, "4\n")
             @test contains(log_content, "[CODE]")
+            @test startswith(log_content, "# Session created name=$(full_name("s")) env_path=")
+            @test occursin(r"\n# Julia started time=20\d\d-\d\d-\d\dT\d\d:\d\d:\d\d command=`.*julia.*`\n", log_content)
 
             close_all_sessions()
             apply_config!(parse_args(String[]))
@@ -638,24 +655,12 @@ end
             apply_config!(parse_args(String[]))
         end
 
-        @testset "--log-dir does not log temp sessions" begin
-            logdir = mktempdir()
-            apply_config!(parse_args(["--log-dir=$logdir"]))
-
-            handler_eval("1+1")  # temp session (env_path="")
-
-            log_files = readdir(logdir)
-            @test isempty(log_files)
-
-            apply_config!(parse_args(String[]))
-        end
-
         @testset "no --log-dir means no logging" begin
             apply_config!(parse_args(String[]))
             create_session("s"; env_path=mktempdir())
 
             handler_eval("1+1"; session="s")
-            @test SESSIONS["s"].log_path == ""
+            @test SESSIONS[full_name("s")].log_path == ""
 
             close_all_sessions()
         end
@@ -668,7 +673,7 @@ end
 
             # Using relative env_path should resolve relative to workspace
             create_session("s"; env_path="myenv")
-            @test SESSIONS["s"].env_path == env_subdir
+            @test SESSIONS[full_name("s")].env_path == env_subdir
             @test handler_eval("dirname(Base.active_project()) == $(repr(env_subdir))"; session="s") == "true"
 
             close_all_sessions()
@@ -692,7 +697,7 @@ end
 
             # This isn't something the AI model can fix, so it isn't a tool result
             @test_throws "no such file or directory" handler_result("1+1"; session="s")
-            @test contains(list_sessions(), "s: not started")
+            @test contains(list_sessions(), "$(full_name("s")): not started")
 
             close_all_sessions()
             apply_config!(parse_args(String[]))
@@ -764,7 +769,6 @@ end
         for name in ("", "a/b", "../x", ".hidden", "a b", "a\n", "a"^65)
             @test is_error_containing(create_session(name), "invalid session name")
         end
-        @test is_error_containing(create_session("s"; mode="other"), "mode must be")
         for threads in ("0", "-1", "4 -e 1", "auto,", "x")
             @test is_error_containing(create_session("s"; threads), "invalid threads")
         end
@@ -782,29 +786,34 @@ end
         restart("opts")
         @test startswith(handler_eval(options; session="opts"), expected)
 
-        # Names are unique
-        @test is_error_containing(create_session("opts"), "already exists")
+        # Names are unique, and aren't used again after a session is closed
+        first_name = full_name("opts")
+        @test occursin(r"^opts-\d+$", first_name)
+        create_session("opts")
+        second_name = full_name("opts")
+        @test first_name != second_name
+        @test SESSIONS[first_name].threads == "3"
+        @test SESSIONS[second_name].threads == ""
+        close_session("opts")
+        create_session("opts")
+        @test full_name("opts") ∉ (first_name, second_name)
+        @test is_error_containing(handler_result("1"; session=second_name), "no session named")
 
-        # Persistent session with a temporary environment
+        # Session with a temporary environment
         create_session("temp-env")
         handler_eval("y = 5"; session="temp-env")
         @test handler_eval("y"; session="temp-env") == "5"
-        @test contains(list_sessions(), "temp-env: idle")
-
-        # Scratch sessions keep options but not state
-        create_session("scratch"; mode="scratch", env_vars=Dict("MY_TEST_VAR" => "z"))
-        @test handler_eval("y = 5"; session="scratch") == "5"
-        @test handler_eval("(@isdefined(y), ENV[\"MY_TEST_VAR\"])"; session="scratch") == "(false, \"z\")"
+        @test contains(list_sessions(), "$(full_name("temp-env")): idle")
 
         # Unknown sessions
         @test is_error_containing(handler_result("1"; session="nope"), "no session named")
         @test is_error_containing(close_session("nope"), "no session named")
 
         # Close
-        @test haskey(SESSIONS, "opts")
+        name = full_name("opts")
+        @test haskey(SESSIONS, name)
         @test !close_session("opts").is_error
-        @test !haskey(SESSIONS, "opts")
-        @test !create_session("opts").is_error
+        @test !haskey(SESSIONS, name)
     finally
         close_all_sessions()
     end
@@ -818,7 +827,6 @@ end
         dir = mktempdir()
         create_session("a")
         create_session("b")
-        create_session("scratch"; mode="scratch")
         handler_eval("z = 1; order = Int[]"; session="a")
 
         # Each waits for the other, so this only works if they run at the same time.
@@ -826,12 +834,10 @@ end
             touch($(repr(joinpath(dir, mine))))
             timedwait(() -> isfile($(repr(joinpath(dir, other)))), 120.0)
             """
-        for (i, (s1, s2)) in enumerate((("a", "b"), ("scratch", "scratch"), ("", "")))
-            r1 = start_eval(rendezvous("$(i)x", "$(i)y"); session=s1)
-            r2 = start_eval(rendezvous("$(i)y", "$(i)x"); session=s2)
-            @test fetch(r1).text == ":ok"
-            @test fetch(r2).text == ":ok"
-        end
+        r1 = start_eval(rendezvous("x", "y"); session="a")
+        r2 = start_eval(rendezvous("y", "x"); session="b")
+        @test fetch(r1).text == ":ok"
+        @test fetch(r2).text == ":ok"
 
         # Start code that runs until the file `go` exists
         function start_blocked(name, started, go, code="")
@@ -844,10 +850,10 @@ end
             r
         end
 
-        # Calls to the same persistent session run in order. Giving up doesn't lose state.
+        # Calls to the same session run in order. Giving up doesn't lose state.
         go = joinpath(dir, "go")
         r1 = start_blocked("a", joinpath(dir, "started"), go, "z += 1")
-        @test contains(list_sessions(), "a: busy")
+        @test contains(list_sessions(), "$(full_name("a")): busy")
         @test is_error_containing(handler_result("z = 100"; session="a", timeout=0.5), "still busy")
         waiting = [start_eval("push!(order, $(i)); z += 10"; session="a") for i in 1:10]
         touch(go)
@@ -856,20 +862,18 @@ end
         @test handler_eval("order == 1:10"; session="a") == "true"
 
         # Restart and close stop running and waiting calls
-        for (i, (name, stop)) in enumerate((
-                ("a", restart), ("scratch", restart), ("a", close_session), ("scratch", close_session),
-            ))
-            r1 = start_blocked(name, joinpath(dir, "stop$(i)"), joinpath(dir, "never"))
+        for (i, stop) in enumerate((restart, close_session))
+            r1 = start_blocked("a", joinpath(dir, "stop$(i)"), joinpath(dir, "never"))
             ran = joinpath(dir, "ran$(i)")
-            r2 = name == "a" ? start_eval("touch($(repr(ran)))"; session=name) : nothing
-            seconds = @elapsed @test !stop(name).is_error
+            r2 = start_eval("touch($(repr(ran)))"; session="a")
+            seconds = @elapsed @test !stop("a").is_error
             @test seconds < 10
             @test is_error_containing(fetch(r1), "restarted or closed by another tool call")
-            isnothing(r2) || @test is_error_containing(fetch(r2), "The code was not run")
+            @test is_error_containing(fetch(r2), "The code was not run")
             @test !isfile(ran)
-            stop === restart && @test handler_eval("@isdefined z"; session=name) == "false"
+            stop === restart && @test handler_eval("@isdefined z"; session="a") == "false"
         end
-        @test collect(keys(SESSIONS)) == ["b"]
+        @test collect(keys(SESSIONS)) == [full_name("b")]
 
         # Eval, restart, and close in quick succession, without waiting for any results
         create_session("fast")
@@ -879,7 +883,7 @@ end
             n += 1
             push!(checks, start_eval("n = (@isdefined(n) ? n : 0) + 1"; session="fast") => string(n))
             if i % 7 == 0
-                args = (Dict{String,Any}("session" => "fast"), MCP.Call(1))
+                args = (Dict{String,Any}("session" => full_name("fast")), MCP.Call(1))
                 if i % 2 == 0
                     push!(stopping, julia_restart_handler(args...))
                 else
@@ -1252,33 +1256,34 @@ end
         s.message(; id=1, method="initialize", params=Dict("protocolVersion" => "2025-06-18"))
         s.message(; method="notifications/initialized")
         s.message(; id=2, method="tools/list")
-        s.call(3, "julia_eval"; code="1+1")
-        responses = [s.next() for i in 1:3]
-        @test [r["id"] for r in responses] == [1, 2, 3]
+        s.call(3, "julia_create_session"; name="s")
+        s.call(4, "julia_eval"; code="1+1", session="s-1")
+        responses = [s.next() for i in 1:4]
+        @test [r["id"] for r in responses] == 1:4
         @test responses[1]["result"]["serverInfo"]["version"] == THIS_PACKAGE_VERSION
         tools = responses[2]["result"]["tools"]
         @test [t["name"] for t in tools] == ["julia_create_session", "julia_eval", "julia_restart", "julia_close_session", "julia_list_sessions"]
         @test [t["annotations"]["readOnlyHint"] for t in tools] == [false, false, false, false, true]
-        @test responses[3]["result"]["content"][1]["text"] == "2"
+        @test responses[4]["result"]["content"][1]["text"] == "2"
     end
 
     # Calls take effect in the order they were sent, without waiting for any response
     with_server() do s
         for round in 1:10
-            s.call("create", "julia_create_session"; name="s", mode="persistent")
+            s.call("create", "julia_create_session"; name="s")
             for i in 1:20
-                s.call(i, "julia_eval"; session="s", code="order = push!(@isdefined(order) ? order : Int[], $(i)); order == 1:$(i)")
+                s.call(i, "julia_eval"; session="s-$(round)", code="order = push!(@isdefined(order) ? order : Int[], $(i)); order == 1:$(i)")
             end
             responses = [s.next() for i in 0:20]
             @test Set(r["id"] for r in responses) == Set(["create"; 1:20])
             @test all(r -> r["id"] == "create" || r["result"]["content"][1]["text"] == "true", responses)
             # Nothing sent after a restart or close can overtake it
-            s.call("restart", "julia_restart"; session="s")
-            s.call("after", "julia_eval"; session="s", code="@isdefined order")
+            s.call("restart", "julia_restart"; session="s-$(round)")
+            s.call("after", "julia_eval"; session="s-$(round)", code="@isdefined order")
             responses = Dict(r["id"] => r["result"] for r in (s.next(), s.next()))
             @test responses["after"]["content"][1]["text"] == "false"
-            s.call("close", "julia_close_session"; session="s")
-            s.call("closed", "julia_eval"; session="s", code="1")
+            s.call("close", "julia_close_session"; session="s-$(round)")
+            s.call("closed", "julia_eval"; session="s-$(round)", code="1")
             responses = Dict(r["id"] => r["result"] for r in (s.next(), s.next()))
             @test !responses["close"]["isError"]
             @test contains(responses["closed"]["content"][1]["text"], "no session named")
@@ -1317,7 +1322,7 @@ Sys.isunix() && @testset "cancel julia_eval" begin
                 "run(`sh -c \"echo \\\$\\\$ > $(dir)/child; sleep 100\"`)",
             ))
             file = joinpath(dir, "pid$(i)")
-            s.call(i, "julia_eval"; code=with_pid(file, code), session="s")
+            s.call(i, "julia_eval"; code=with_pid(file, code), session="s-1")
             pid = read_pid(file)
             @test is_running(pid)
             if contains(code, "child")
@@ -1333,22 +1338,22 @@ Sys.isunix() && @testset "cancel julia_eval" begin
             @test r["id"] == "list"
         end
         # The next eval gets a new session
-        s.call(10, "julia_eval"; code="@isdefined x", session="s")
+        s.call(10, "julia_eval"; code="@isdefined x", session="s-1")
         @test text(s.next()) == "false"
         @test any(f -> contains(read(f, String), "[STATUS] Cancelled"), readdir(logs; join=true))
 
         # Cancelling a call that is waiting for its turn doesn't affect the running one
         file = joinpath(dir, "waiting")
         started = joinpath(dir, "waiting-started")
-        s.call(11, "julia_eval"; code=with_pid(started, "y = 1; sleep(1); y"), session="s")
+        s.call(11, "julia_eval"; code=with_pid(started, "y = 1; sleep(1); y"), session="s-1")
         read_pid(started)
-        s.call(12, "julia_eval"; code="touch($(repr(file)))", session="s")
+        s.call(12, "julia_eval"; code="touch($(repr(file)))", session="s-1")
         s.cancel(12)
         r = s.next()
         @test r["id"] == 11
         @test text(r) == "1"
         s.cancel(11) # Too late
-        s.call(14, "julia_eval"; code="y", session="s")
+        s.call(14, "julia_eval"; code="y", session="s-1")
         r = s.next()
         @test r["id"] == 14
         @test text(r) == "1"
@@ -1356,12 +1361,12 @@ Sys.isunix() && @testset "cancel julia_eval" begin
 
         # Cancel while the worker is starting
         for delay in (0.0, 0.05, 0.3)
-            s.call(20, "julia_restart"; session="s")
+            s.call(20, "julia_restart"; session="s-1")
             @test s.next()["id"] == 20
-            s.call(21, "julia_eval"; code="1", session="s")
+            s.call(21, "julia_eval"; code="1", session="s-1")
             sleep(delay)
             s.cancel(21)
-            s.call(22, "julia_eval"; code="2", session="s")
+            s.call(22, "julia_eval"; code="2", session="s-1")
             r = s.next()
             @test r["id"] == 22
             @test text(r) == "2"
@@ -1369,7 +1374,7 @@ Sys.isunix() && @testset "cancel julia_eval" begin
 
         # Leave a call running
         file = joinpath(dir, "last")
-        s.call(30, "julia_eval"; code=with_pid(file, "while true end"), session="s")
+        s.call(30, "julia_eval"; code=with_pid(file, "while true end"), session="s-1")
         read_pid(file)
     end
     # The server stops soon after its input is closed, and so does the worker
@@ -1378,9 +1383,13 @@ Sys.isunix() && @testset "cancel julia_eval" begin
 end
 
 Sys.isunix() && @testset "cancel just as julia_eval finishes" begin
-    # Either there is a response and the session is alive, or neither
+    # There are three possible outcomes:
+    # - finished: there is a response, and the session is alive
+    # - stopped: there is no response, and the session has lost its state
+    # - skipped: there is no response, and the session is as it was, because the cancel came
+    #   before the eval started. This is rare, unless the computer is busy.
     dir = mktempdir()
-    outcomes = Set{Bool}()
+    outcomes = Set{Symbol}()
     with_server() do s
         s.call(0, "julia_create_session"; name="s", env_path=dir)
         @test s.next()["id"] == 0
@@ -1394,20 +1403,21 @@ Sys.isunix() && @testset "cancel just as julia_eval finishes" begin
         text(id) = responses[id]["result"]["content"][1]["text"]
         z = 0 # The value of `z` in the session, or 0 if there is no session
         for i in 1:40
-            s.call(i, "julia_eval"; code="z = (@isdefined(z) ? z : 0) + 1; sleep(0.02); z", session="s")
+            s.call(i, "julia_eval"; code="z = (@isdefined(z) ? z : 0) + 1; sleep(0.02); z", session="s-1")
             # Wait for a new session to start, so that the cancel is near the end of the eval
             z == 0 ? sleep(0.9) : sleep(0.01 + 0.002*(i % 15))
             s.cancel(i)
             s.message(; id="ping$(i)", method="ping")
-            s.call("check$(i)", "julia_eval"; code="@isdefined(z) ? z : 0", session="s")
+            s.call("check$(i)", "julia_eval"; code="@isdefined(z) ? z : 0", session="s-1")
             while !haskey(responses, "check$(i)")
                 read_response()
             end
-            survived = text("check$(i)") != "0"
-            push!(outcomes, survived)
-            z = survived ? z + 1 : 0
-            @test text("check$(i)") == string(z)
-            if survived
+            new_z = parse(Int, text("check$(i)"))
+            @test new_z in (0, z, z + 1)
+            outcome = new_z == z + 1 ? :finished : new_z == 0 ? :stopped : :skipped
+            push!(outcomes, outcome)
+            z = new_z
+            if outcome === :finished
                 # The eval finished before the cancel, so it has a response, maybe a later one
                 while !haskey(responses, i)
                     read_response()
@@ -1424,14 +1434,15 @@ Sys.isunix() && @testset "cancel just as julia_eval finishes" begin
         end
         @test isempty(intersect(keys(responses), cancelled))
     end
-    @test outcomes == Set([true, false])
+    @test issubset([:finished, :stopped], outcomes)
 end
 
 Sys.isunix() && @testset "SIGTERM" begin
     dir = mktempdir()
     file = joinpath(dir, "pid")
     with_server() do s
-        s.call(1, "julia_eval"; code="write($(repr(file)), string(getpid(), '\\n')); while true end")
+        s.call(0, "julia_create_session"; name="s")
+        s.call(1, "julia_eval"; session="s-1", code="write($(repr(file)), string(getpid(), '\\n')); while true end")
         pid = read_pid(file)
         kill(s.process)
         @test timedwait(() -> process_exited(s.process), 10.0) === :ok
