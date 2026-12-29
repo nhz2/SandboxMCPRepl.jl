@@ -23,18 +23,6 @@ Requires Julia ≥1.12 and bubblewrap (`bwrap`) for a sandbox.
 
 All agents using the same server, including subagents, share the sessions by name. In Claude Code, subagents use the same server as the main agent. In Codex, each subagent starts its own server, so they can't see each other's sessions. Different sessions run at the same time. Calls to the same session run one at a time, in the order they were sent. There is no limit on the number of sessions, and each one keeps a Julia process running until it is closed.
 
-## Security
-
-`julia_eval` runs any code the AI assistant writes, so the sandbox is what protects your computer. The launcher used by the plugins below blocks network access and limits writes to the project directory and, under Claude Code, its scratchpads. Code in the sandbox can still:
-
-- Read `/usr`, `/etc`, `/sys`, `~/.julia`, `~/bin`, `~/.local/bin`, `~/packages`, and the Julia installation.
-- Read the environment variables of the MCP server, including any API keys in them. Anything the code prints is sent to the AI model.
-- Change any file in the project directory. This includes files that other programs run later outside of the sandbox, such as `.git/hooks` and `.claude/settings.json`.
-- Read and change the scratchpads of all your Claude Code sessions, including those of other projects. `SANDBOX_JULIA_MCP_SCRATCH` can turn this off, see below.
-- Use the GPU devices directly.
-
-The code and output of all sessions are saved as plain text in `agent-logs`.
-
 ## Installation
 
 ### Claude Code plugin

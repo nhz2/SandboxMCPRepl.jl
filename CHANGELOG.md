@@ -26,8 +26,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - Fixed stderr output from one eval sometimes showing up in the result of the next one.
 - Fixed evals running until the timeout after code redirected stdout without restoring it, or if a background task printed at the wrong moment.
 - The default `--out-limit` is now 10,000 instead of 20,000, so that results stay under the size where Claude Code saves them to a file.
-- `julia_restart` now returns an error if there is no such session.
-- Removed support for MCP version 2025-03-26, because it requires JSON-RPC batches. Clients that ask for it are offered 2025-11-25.
 
 ## [v0.3.2](https://github.com/nhz2/SandboxMCPRepl.jl/tree/v0.3.2) - 2026-09-07
 
