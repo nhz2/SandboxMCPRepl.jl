@@ -13,7 +13,7 @@ Requires Julia ≥1.12 and bubblewrap (`bwrap`) for a sandbox.
 ## Tools
 
 - **julia_create_session(name, env_path?, threads?, env_vars?)** — create a named session and return its name, which is `name` with a number added to make it unique, for example `fix-parser-1`. Julia starts on the first `julia_eval` call.
-  - `env_path` sets the Julia project directory (omit for a temporary environment).
+  - `env_path` sets the Julia project directory (omit for a temporary environment). It doesn't change the working directory, which is always the root of the workspace at first.
   - `threads` is the value of Julia's `--threads` option, for example `"4"` or `"auto"`.
   - `env_vars` is an object of environment variables to set in the session.
 - **julia_eval(code, session, timeout?)** — execute Julia code in a session. `timeout` defaults to 600s. If a call times out or is cancelled, the Julia process is stopped and its state is lost. `code` can be at most 8 MiB.
@@ -60,7 +60,7 @@ Start a new Codex thread after installing the plugin so the Julia MCP tools are 
 --env=KEY=VALUE               Environment variable passed to worker sessions. Can be repeated.
 --log-dir=PATH                Directory where logs of named-session inputs and outputs are saved. If empty or unset, no logs are saved.
 --out-limit=BYTES             Max bytes to keep from the start and from the end of stdout, and of stderr (default: 10,000).
---workspace=PATH              Input relative paths are relative to this directory.
+--workspace=PATH              Working directory of the sessions. Input relative paths are relative to this directory.
 --version, -v                 Show version and exit.
 --help, -h                    Show this message and exit.
 ```

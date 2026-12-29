@@ -405,8 +405,8 @@ end
 
     x = JuliaSession(; project_path=joinpath(@__DIR__, "testenv"))
     reset_session!(x)
-    r = eval_session!(x, "using Pkg; Pkg.instantiate(); using Example; pwd()", time_ns()+600*10^9, 2000)
-    @test nice_string(r.out) == repr(joinpath(@__DIR__, "testenv"))
+    r = eval_session!(x, "using Pkg; Pkg.instantiate(); using Example; (dirname(Base.active_project()), pwd())", time_ns()+600*10^9, 2000)
+    @test nice_string(r.out) == repr((joinpath(@__DIR__, "testenv"), pwd()))
     clean_up_session!(x)
 
     # worker_env
@@ -731,7 +731,7 @@ end
             close_all_sessions()
         end
 
-        @testset "--workspace affects relative env_path resolution" begin
+        @testset "--workspace affects the working directory and relative env_path resolution" begin
             workspace_dir = realpath(mktempdir())
             env_subdir = joinpath(workspace_dir, "myenv")
             mkpath(env_subdir)
@@ -741,6 +741,10 @@ end
             create_session("s"; env_path="myenv")
             @test SESSIONS[full_name("s")].env_path == env_subdir
             @test handler_eval("dirname(Base.active_project()) == $(repr(env_subdir))"; session="s") == "true"
+            @test handler_eval("pwd()"; session="s") == repr(workspace_dir)
+            # A temporary environment isn't in the workspace
+            @test handler_eval("(pwd(), dirname(Base.active_project()) == pwd())") == repr((workspace_dir, false))
+            @test readdir(workspace_dir) == ["myenv"]
 
             close_all_sessions()
             apply_config!(parse_args(String[]))

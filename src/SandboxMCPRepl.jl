@@ -32,7 +32,7 @@ Options:
     --env=KEY=VALUE               Environment variable passed to worker sessions. Can be repeated.
     --log-dir=PATH                Directory where logs of named-session inputs and outputs are saved. If empty or unset, no logs are saved.
     --out-limit=BYTES             Max bytes to keep from the start and from the end of stdout, and of stderr (default: 10,000).
-    --workspace=PATH              Input relative paths are relative to this directory.
+    --workspace=PATH              Working directory of the sessions. Input relative paths are relative to this directory.
     --version, -v                 Show version and exit.
     --help, -h                    Show this message and exit.
 
@@ -229,6 +229,7 @@ function create_mcp_server()
                 Calls to the same session run one at a time. To work in parallel, each agent should create its own session, with a specific name like "fix-parser-tests".
                 Don't change the packages of the same environment from two sessions at the same time, because one of the changes can be lost.
                 Close sessions that are no longer needed with julia_close_session.
+                The working directory of a new session is the root of the workspace, not env_path.
                 """,
                 parameters = [
                     MCP.ToolParameter(

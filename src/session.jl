@@ -261,14 +261,15 @@ function reset_session!(x::JuliaSession)::JuliaSession
         clean_up_session!(x)
     end
     proj_path = x.project_path
-    pwd = if isnothing(proj_path)
+    project = if isnothing(proj_path)
         x.temp_dir_to_cleanup = mktempdir()
     else
         abspath(proj_path)
     end
     script = repl_worker_script(;x.sentinel, x.error_sentinel, startup=ifelse(x.use_revise,REVISE_STARTUP,""))
     try
-        julia = setenv(Cmd([x.julia_cmd; "--project=$(pwd)"; "-e"; script]), x.worker_env; dir=pwd)
+        # The worker has the same working directory as the server.
+        julia = setenv(Cmd([x.julia_cmd; "--project=$(project)"; "-e"; script]), x.worker_env)
         cmd = pipeline(
             # `detach` puts the worker in its own process group. See `kill_worker_group`.
             Sys.iswindows() ? julia : detach(julia);
