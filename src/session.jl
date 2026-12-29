@@ -173,6 +173,20 @@ function kill_worker_group(pid::Cint)
     nothing
 end
 
+"""
+Ask a worker to exit. The callers must check that it does, and use `kill_worker_group` if not.
+
+Windows denies access to a process that is already exiting, so that error is ignored.
+"""
+function terminate_worker(worker::Base.Process)
+    try
+        kill(worker)
+    catch e
+        (e isa Base.IOError && e.code == Base.UV_EACCES) || rethrow()
+    end
+    nothing
+end
+
 # Runs when the server exits, for example because of a SIGTERM.
 function kill_all_workers()
     @lock WORKER_PIDS_LOCK foreach(kill_worker_group, WORKER_PIDS)
@@ -196,7 +210,7 @@ function stop_worker!(x::JuliaSession)
     worker = x.worker
     isnothing(worker) && return
     if !process_exited(worker)
-        kill(worker) # This gives the worker a chance to clean up
+        terminate_worker(worker) # This gives the worker a chance to clean up
         timedwait(() -> process_exited(worker), 2.0; pollint=0.01)
     end
     pid = x.worker_pid
@@ -484,7 +498,7 @@ function eval_session!(should_stop, x::JuliaSession, code::String, deadline::UIn
             kill_worker_group(worker_pid)
         elseif time_left() ≤ 0 && !timed_out
             timed_out = true
-            kill(worker) # Hopefully the worker prints a nice stack trace before it exits
+            terminate_worker(worker) # Hopefully the worker prints a nice stack trace before it exits
         elseif time_left() ≤ -5*Int64(10)^9
             kill_worker_group(worker_pid)
         end
