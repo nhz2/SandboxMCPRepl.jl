@@ -87,15 +87,6 @@ Examples:
     -- /opt/julia/bin/julia     Use a specific Julia binary
 ```
 
-## Development
-
-`Pkg.test()` runs the normal tests. The reference tests check the server against the official MCP Python SDK and JSON Schemas. They need Linux, and install Python in `test/reference`:
-
-```sh
-julia --project=test/reference -e 'using Pkg; Pkg.instantiate()'
-julia --project=test/reference test/reference/runtests.jl
-```
-
 ## Alternatives
 
 Other projects that give AI agents access to Julia:

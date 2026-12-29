@@ -1,6 +1,0 @@
-[deps]
-python = ">=3.13,<3.14"
-
-[pip.deps]
-jsonschema = "==4.26.0"
-mcp = "==2.4.1"
