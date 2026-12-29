@@ -1,4 +1,5 @@
-using Test: @test, @testset, @test_logs, @test_throws
+using Test: @test, @testset, @test_logs, @test_throws, TestLogger
+using Base.CoreLogging: with_logger
 using SandboxMCPRepl:
     SandboxMCPRepl,
     JuliaSession,
@@ -707,11 +708,11 @@ end
             not_a_dir = tempname()
             write(not_a_dir, "")
             apply_config!(parse_args(["--log-dir=$not_a_dir"]))
-            create_session("s"; env_path=mktempdir())
 
-            # One warning when Julia starts, and one for each eval
+            # One warning when the session is created, one when Julia starts, and one for each eval
             warning = (:warn, "Failed to write to a session log")
-            @test_logs warning warning warning begin
+            @test_logs warning warning warning warning begin
+                create_session("s"; env_path=mktempdir())
                 @test handler_eval("x = 5"; session="s") == "5"
                 @test handler_eval("x"; session="s") == "5"
             end
@@ -1218,7 +1219,10 @@ end
         end
         waits = MCP.Server(; name="", version="", tools=[MCP.Tool(name="wait", description="", handler=wait_handler)])
         input, output = os_pipe(), os_pipe()
-        task = Threads.@spawn MCP.serve(waits, input.out, output.in)
+        logger = TestLogger()
+        task = with_logger(logger) do
+            Threads.@spawn MCP.serve(waits, input.out, output.in)
+        end
         next() = JSON.parse(readline(output))
         cancel_message(params) = JSON.json(Dict("jsonrpc" => "2.0", "method" => "notifications/cancelled", "params" => params))
         cancel(id) = println(input, cancel_message(Dict("requestId" => id, "reason" => "test")))
@@ -1271,6 +1275,9 @@ end
         @test take!(ended) == (5 => true)
         close(output.in)
         @test isempty(read(output))
+        # Only the cancels of "1" and 1:200 stopped a call, and nothing else is logged
+        @test length(logger.logs) == 201
+        @test all(l -> l.message == "The client cancelled a tool call", logger.logs)
 
         # Only one of `finish!` and `cancel!` can win
         for i in 1:1000
