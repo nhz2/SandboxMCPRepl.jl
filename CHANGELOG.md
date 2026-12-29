@@ -12,6 +12,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - Timeouts are now enforced when the code has started other programs. Those programs are also killed.
 - `julia_eval` results are now marked as errors if the code throws an error, times out, or makes the worker exit.
 - Invalid arguments now return a clear error, and no longer close the session. This includes misspelled argument names.
+- Problems inside the server, such as a worker that can't be started, are now logged to stderr and returned as a JSON-RPC "Internal error" instead of a tool result.
+- A problem with writing to `--log-dir` is now only a warning. Before, it closed the session and lost the result.
 - Fixed a hang when `julia_eval` was given more than 8 MiB of code.
 - `julia_restart` now returns an error if there is no session for `env_path`.
 - `dir` and `dir/` are now the same session.

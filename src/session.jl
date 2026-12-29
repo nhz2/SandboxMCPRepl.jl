@@ -176,56 +176,57 @@ function kill_all_workers()
     @lock WORKER_PIDS_LOCK foreach(kill_worker_group, WORKER_PIDS)
 end
 
-# This will leak on errors, instead of crashing the server.
+"""
+    warn_on_error(f, action::String)
+
+Run `f()`. If it throws, log a warning that we failed to do the `action`, and carry on.
+"""
+function warn_on_error(f, action::String)::Nothing
+    try
+        f()
+    catch e
+        @warn "Failed to $(action)" exception=(e, catch_backtrace())
+    end
+    nothing
+end
+
+function stop_worker!(x::JuliaSession)
+    worker = x.worker
+    if !isnothing(worker) && !process_exited(worker)
+        kill(worker) # This gives the worker a chance to clean up
+        timedwait(() -> process_exited(worker), 2.0; pollint=0.01)
+    end
+    pid = x.worker_pid
+    if !isnothing(pid)
+        kill_worker_group(pid)
+        if timedwait(() -> process_exited(worker), 5.0; pollint=0.01) !== :ok
+            @warn "A worker is still running after it was killed" pid
+        end
+        @lock WORKER_PIDS_LOCK delete!(WORKER_PIDS, pid)
+    end
+end
+
+# If a step fails, this logs a warning and leaks something, instead of crashing the server.
 function clean_up_session!(x::JuliaSession)
     # Stop the worker first. Closing `worker_in` can block while the worker is alive and
     # not reading from it.
-    try
-        worker = x.worker
-        if !isnothing(worker) && !process_exited(worker)
-            kill(worker) # This gives the worker a chance to clean up
-            timedwait(() -> process_exited(worker), 2.0; pollint=0.01)
-        end
-        pid = x.worker_pid
-        if !isnothing(pid)
-            kill_worker_group(pid)
-            timedwait(() -> process_exited(worker), 5.0; pollint=0.01)
-            @lock WORKER_PIDS_LOCK delete!(WORKER_PIDS, pid)
-        end
-    catch
-    end
+    warn_on_error(() -> stop_worker!(x), "stop a worker")
     x.worker = nothing
     x.worker_pid = nothing
-    try
-        close(x.worker_in)
-    catch
-    end
+    warn_on_error(() -> close(x.worker_in), "close a worker's stdin")
     x.worker_in = Pipe()
-    try
-        in_writer = x.in_writer
-        !isnothing(in_writer) && close(in_writer.channel)
-    catch
-    end
+    in_writer = x.in_writer
+    isnothing(in_writer) || close(in_writer.channel)
     x.in_writer = nothing
-    try
-        close(x.worker_out)
-    catch
-    end
+    warn_on_error(() -> close(x.worker_out), "close a worker's stdout")
     x.worker_out = Pipe()
-    try
-        close(x.worker_err)
-    catch
-    end
+    warn_on_error(() -> close(x.worker_err), "close a worker's stderr")
     x.worker_err = Pipe()
-    try
-        close(x.event_channel)
-    catch
-    end
+    close(x.event_channel)
     x.event_channel = Channel{Pair{Symbol, Vector{UInt8}}}(6)
-    try
-        temp_dir_to_cleanup = x.temp_dir_to_cleanup
-        !isnothing(temp_dir_to_cleanup) && rm(temp_dir_to_cleanup; force=true, recursive=true)
-    catch
+    temp_dir = x.temp_dir_to_cleanup
+    if !isnothing(temp_dir)
+        warn_on_error(() -> rm(temp_dir; force=true, recursive=true), "remove a temporary directory")
     end
     x.temp_dir_to_cleanup = nothing
     x.working = false

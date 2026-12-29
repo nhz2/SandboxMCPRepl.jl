@@ -1,4 +1,4 @@
-using Test: @test, @testset, @test_throws
+using Test: @test, @testset, @test_logs, @test_throws
 using SandboxMCPRepl:
     SandboxMCPRepl,
     JuliaSession,
@@ -507,12 +507,12 @@ end
     cleanup_handler_sessions!()
 
     # No sessions
-    result = julia_list_sessions_handler(Dict{String,Any}(), MCP.Call(1))
+    result = julia_list_sessions_handler(Dict{String,Any}(), MCP.Call(1)).text
     @test result == "No active Julia sessions."
 
     # With a session
     SESSIONS["/test/path"] = JuliaSession()
-    result = julia_list_sessions_handler(Dict{String,Any}(), MCP.Call(1))
+    result = julia_list_sessions_handler(Dict{String,Any}(), MCP.Call(1)).text
     @test contains(result, "Active Julia sessions:")
     @test contains(result, "/test/path")
 
@@ -536,7 +536,7 @@ handler_eval(code; kwargs...) = handler_result(code; kwargs...).text
         apply_config!(parse_args(String[]))
 
         @testset "basic eval (temp session)" begin
-            result = handler_eval("1+1")
+            result = @test_logs handler_eval("1+1") # Nothing is logged
             @test result == "2"
             @test isempty(SESSIONS)
         end
@@ -611,6 +611,23 @@ handler_eval(code; kwargs...) = handler_result(code; kwargs...).text
             apply_config!(parse_args(String[]))
         end
 
+        @testset "a broken --log-dir doesn't break the session" begin
+            env_dir = mktempdir()
+            not_a_dir = tempname()
+            write(not_a_dir, "")
+            apply_config!(parse_args(["--log-dir=$not_a_dir"]))
+
+            @test_logs (:warn, "Failed to start a session log") (:warn, "Failed to write to a session log") begin
+                @test handler_eval("x = 5"; env_path=env_dir) == "5"
+            end
+            @test_logs (:warn, "Failed to write to a session log") begin
+                @test handler_eval("x"; env_path=env_dir) == "5"
+            end
+
+            cleanup_handler_sessions!()
+            apply_config!(parse_args(String[]))
+        end
+
         @testset "--log-dir does not log temp sessions" begin
             logdir = mktempdir()
             apply_config!(parse_args(["--log-dir=$logdir"]))
@@ -658,12 +675,13 @@ handler_eval(code; kwargs...) = handler_result(code; kwargs...).text
             cleanup_handler_sessions!()
         end
 
-        @testset "bad julia_cmd returns error" begin
+        @testset "bad julia_cmd throws" begin
             apply_config!(parse_args(["--", "/nonexistent/julia"]))
             env_dir = mktempdir()
 
-            result = handler_result("1+1"; env_path=env_dir)
-            @test result.is_error
+            # This isn't something the AI model can fix, so it isn't a tool result
+            @test_throws Base.IOError handler_result("1+1"; env_path=env_dir)
+            @test !only(values(SESSIONS)).working
 
             cleanup_handler_sessions!()
             apply_config!(parse_args(String[]))
@@ -751,7 +769,7 @@ end
                     MCP.ToolParameter(name="text", type="string", description="Text", required=true),
                     MCP.ToolParameter(name="n", type="number", description="Repeats", default=2.0),
                 ],
-                handler = (p, call) -> p["text"]^Int(p["n"]),
+                handler = (p, call) -> MCP.ToolResult(p["text"]^Int(p["n"]), false),
             ),
             MCP.Tool(name="throws", description="Throws", handler = (p, call) -> error("oops")),
             MCP.Tool(
@@ -759,7 +777,8 @@ end
                 description = "Fails",
                 handler = (p, call) -> MCP.ToolResult("bad", true),
             ),
-            MCP.Tool(name="bytes", description="Invalid UTF-8", handler = (p, call) -> "a\xffb"),
+            MCP.Tool(name="bytes", description="Invalid UTF-8", handler = (p, call) -> MCP.ToolResult("a\xffb", false)),
+            MCP.Tool(name="string", description="Returns the wrong type", handler = (p, call) -> "a"),
         ]
     )
     # Returns the response, or `nothing` if there isn't one
@@ -809,7 +828,7 @@ end
         @test !haskey(request("tools/list")["result"], "nextCursor")
         tools = request("tools/list")["result"]["tools"]
         @test all(t -> t["annotations"] == Dict("readOnlyHint" => false), tools)
-        @test [t["name"] for t in tools] == ["echo", "throws", "fails", "bytes"]
+        @test [t["name"] for t in tools] == ["echo", "throws", "fails", "bytes", "string"]
         @test tools[1]["inputSchema"] == Dict(
             "type" => "object",
             "properties" => Dict(
@@ -820,7 +839,7 @@ end
             "additionalProperties" => false,
         )
         # Extra schema keywords are sent to the client
-        tool = MCP.Tool(name="t", description="", handler=(p, call) -> "", parameters=[
+        tool = MCP.Tool(name="t", description="", handler=(p, call) -> MCP.ToolResult("", false), parameters=[
             MCP.ToolParameter(name="mode", type="string", description="Mode", default="a", schema=Dict("enum" => ["a", "b"])),
             MCP.ToolParameter(name="vars", type="object", description="Vars", schema=Dict("additionalProperties" => Dict("type" => "string"))),
         ])
@@ -836,7 +855,6 @@ end
         @test tool_result(call("echo", Dict("text" => "ab"))) == (false, "abab")
         @test tool_result(call("echo", Dict("text" => "∀\n\0\e[31m\"", "n" => 1))) == (false, "∀\n\0\e[31m\"")
         @test tool_result(call("fails", Dict())) == (true, "bad")
-        @test tool_result(call("throws", Dict())) == (true, "Error: oops")
         @test tool_result(call("echo", Dict())) == (true, "Error: missing required argument: text")
         @test tool_result(call("echo", Dict("text" => "a", "txet" => "b"))) == (true, "Error: unknown argument: txet")
         for (name, value) in ("text" => 5, "text" => nothing, "n" => "1", "n" => true, "n" => big(2)^63)
@@ -882,12 +900,12 @@ end
             @test get(r, "id", nothing) == id
             @test haskey(r, "id") == !isnothing(id)
         end
-        # An error that isn't expected
-        connection = MCP.Connection(server)
-        MCP.send_error(connection, 1, ErrorException("secret"))
-        r = take!(connection.responses)
-        @test code(JSON.parse(r)) == MCP.INTERNAL_ERROR
-        @test !contains(r, "secret")
+        # A handler that throws or returns the wrong type has a bug. It is logged, but the
+        # client doesn't get the details.
+        for name in ("throws", "string")
+            r = @test_logs (:error, "Internal error") call(name, Dict())
+            @test r["error"] == Dict("code" => MCP.INTERNAL_ERROR, "message" => "Internal error")
+        end
     end
 
     @testset "no response" begin
@@ -913,7 +931,7 @@ end
         gates = Dict(name => Channel{String}(1) for name in ("a", "b"))
         gated = MCP.Server(; name="", version="", tools=[
             MCP.Tool(name="wait", description="", parameters = [MCP.ToolParameter(name="gate", type="string", description="")],
-                handler = (p, call) -> take!(gates[p["gate"]])),
+                handler = (p, call) -> MCP.ToolResult(take!(gates[p["gate"]]), false)),
         ])
         input, output = Base.BufferStream(), Base.BufferStream()
         task = Threads.@spawn MCP.serve(gated, input, output)
@@ -941,7 +959,7 @@ end
         n = 200
         many = MCP.Server(; name="", version="", tools=[
             MCP.Tool(name="echo", description="", parameters = [MCP.ToolParameter(name="i", type="integer", description="")],
-                handler = (p, call) -> (sleep(0.01*rand()); "x"^10_000 * string(p["i"]))),
+                handler = (p, call) -> (sleep(0.01*rand()); MCP.ToolResult("x"^10_000 * string(p["i"]), false))),
         ])
         messages = [call_message(i, "echo", Dict("i" => i)) for i in 1:n]
         many_input, many_output = Base.BufferStream(), Base.BufferStream()
@@ -965,7 +983,7 @@ end
                 sleep(0.001)
             end
             put!(ended, call.id => MCP.is_cancelled(call))
-            "done"
+            MCP.ToolResult("done", false)
         end
         waits = MCP.Server(; name="", version="", tools=[MCP.Tool(name="wait", description="", handler=wait_handler)])
         input, output = Base.BufferStream(), Base.BufferStream()
@@ -1089,7 +1107,7 @@ end
     # Text printed by a tool or a subprocess must not end up in the output
     script = """
         using SandboxMCPRepl.MCP
-        tool = MCP.Tool(name="noisy", description="", handler = (p, call) -> (println("noise"); run(`\$(Base.julia_cmd()) --version`); "ok"))
+        tool = MCP.Tool(name="noisy", description="", handler = (p, call) -> (println("noise"); run(`\$(Base.julia_cmd()) --version`); MCP.ToolResult("ok", false)))
         MCP.serve_stdio(MCP.Server(name="", version="", tools=[tool]))
         """
     message = Dict("jsonrpc" => "2.0", "id" => 1, "method" => "tools/call", "params" => Dict("name" => "noisy"))

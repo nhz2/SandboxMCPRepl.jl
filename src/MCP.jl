@@ -95,9 +95,13 @@ end
 """
 A tool that the client can call.
 
-`handler` takes a dictionary of arguments and a [`Call`](@ref), and returns a `String` or
-a `ToolResult`. Handlers can run at the same time on different threads, so they must
+`handler` takes a dictionary of arguments and a [`Call`](@ref), and returns a
+[`ToolResult`](@ref). Handlers can run at the same time on different threads, so they must
 lock any shared data that can change.
+
+If the tool fails in a way that the AI model should know about, return a `ToolResult` with
+`is_error` set. An exception means there is a bug or something is broken on the server. It
+is logged, and the client is only told that there was an internal error.
 
 A slow handler should check `is_cancelled(call)` and stop early if it is true. If the
 handler does something that depends on whether the client gets the result, it should
@@ -179,17 +183,12 @@ function call_tool(server::Server, params::Dict{String, Any}, call::Call)::ToolR
     tool = server.tools[idx]
     given = something(get(params, "arguments", nothing), Dict{String, Any}())
     given isa Dict{String, Any} || throw(RPCError(INVALID_PARAMS, "arguments must be an object"))
-    # From here on, errors are returned as tool results, so that the AI model can read
-    # them. Clients don't always show JSON-RPC errors to the model.
+    # Bad arguments are reported with a tool result, so that the AI model can read what is
+    # wrong and try again. Clients don't always show JSON-RPC errors to the model.
     problem = check_arguments(tool, given)
     isnothing(problem) || return ToolResult("Error: " * problem, true)
     defaults = Dict{String, Any}(p.name => p.default for p in tool.parameters if !isnothing(p.default))
-    try
-        result = tool.handler(merge(defaults, given), call)
-        result isa ToolResult ? result : ToolResult(result, false)
-    catch e
-        ToolResult("Error: " * sprint(showerror, e), true)
-    end
+    tool.handler(merge(defaults, given), call)::ToolResult
 end
 
 """
@@ -236,12 +235,17 @@ end
 
 send_result(connection::Connection, id, result) = send(connection, id, "result", result)
 
-function send_error(connection::Connection, id, e)
-    if !(e isa RPCError)
-        @error "Internal error" exception=(e, catch_backtrace())
-        e = RPCError(INTERNAL_ERROR, "Internal error")
-    end
+send_error(connection::Connection, id, e::RPCError) =
     send(connection, id, "error", Dict{String, Any}("code" => e.code, "message" => e.message))
+
+"""
+Get the error to send to the client for an exception that was just caught. Unexpected
+exceptions are logged, and the client isn't told the details.
+"""
+function rpc_error(e)::RPCError
+    e isa RPCError && return e
+    @error "Internal error" exception=(e, catch_backtrace())
+    RPCError(INTERNAL_ERROR, "Internal error")
 end
 
 function start_call(connection::Connection, id::RequestId, params::Dict{String, Any})
@@ -260,7 +264,8 @@ function run_call(connection::Connection, call::Call, params::Dict{String, Any})
             "isError" => result.is_error,
         ))
     catch e
-        finish!(call) && send_error(connection, call.id, e)
+        err = rpc_error(e) # This logs the exception even if the call was cancelled
+        finish!(call) && send_error(connection, call.id, err)
     finally
         @lock connection.calls_lock delete!(connection.calls, call)
     end
@@ -330,7 +335,7 @@ function handle_line(connection::Connection, line::String)::Nothing
             send_result(connection, id, request_result(connection.server, method, params))
         end
     catch e
-        send_error(connection, id, e)
+        send_error(connection, id, rpc_error(e))
     end
     nothing
 end

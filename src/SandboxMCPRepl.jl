@@ -62,10 +62,12 @@ function julia_eval_handler(params, call::MCP.Call)::MCP.ToolResult
             if !session.working
                 reset_session!(session)
                 if !isempty(LOG_DIR[]) && !is_temp
-                    mkpath(LOG_DIR[])
                     new_log_path = gen_log_path(LOG_DIR[], abs_env_path)
-                    write(new_log_path, "# Session started env=$(repr(abs_env_path))\n")
                     SESSION_LOGS[abs_env_path] = new_log_path
+                    warn_on_error("start a session log") do
+                        mkpath(LOG_DIR[])
+                        write(new_log_path, "# Session started env=$(repr(abs_env_path))\n")
+                    end
                 end
             end
             eval_results = eval_session!(session, code, deadline, OUT_LIMIT[]) do
@@ -79,16 +81,20 @@ function julia_eval_handler(params, call::MCP.Call)::MCP.ToolResult
             end
             if !isempty(LOG_DIR[]) && !is_temp
                 out_log = cancelled ? "[STATUS] Cancelled" : log_string(eval_results)
-                open(SESSION_LOGS[abs_env_path]; append=true) do io
-                    println(io, "[CODE]")
-                    println(io, code)
-                    println(io, out_log)
+                # The code already ran, so a problem with the log must not lose its result.
+                warn_on_error("write to a session log") do
+                    open(SESSION_LOGS[abs_env_path]; append=true) do io
+                        println(io, "[CODE]")
+                        println(io, code)
+                        println(io, out_log)
+                    end
                 end
             end
             MCP.ToolResult(nice_string(eval_results), eval_results.worker_died || eval_results.threw)
-        catch e
+        catch
+            # Something is broken on our side, so don't trust the session anymore.
             clean_up_session!(session)
-            MCP.ToolResult(repr(e), true)
+            rethrow()
         finally
             if is_temp
                 clean_up_session!(session)
@@ -210,8 +216,8 @@ function julia_restart_handler(params, call::MCP.Call)::MCP.ToolResult
     end
 end
 
-function julia_list_sessions_handler(params, call::MCP.Call)::String
-    lock(SERVER_LOCK) do
+function julia_list_sessions_handler(params, call::MCP.Call)::MCP.ToolResult
+    text = lock(SERVER_LOCK) do
         if isempty(SESSIONS)
             "No active Julia sessions."
         else
@@ -222,6 +228,7 @@ function julia_list_sessions_handler(params, call::MCP.Call)::String
             "Active Julia sessions:\n" * join(lines, "\n")
         end
     end
+    MCP.ToolResult(text, false)
 end
 
 function close_all_sessions()
