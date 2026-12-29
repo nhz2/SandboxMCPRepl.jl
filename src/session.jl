@@ -194,7 +194,8 @@ end
 
 function stop_worker!(x::JuliaSession)
     worker = x.worker
-    if !isnothing(worker) && !process_exited(worker)
+    isnothing(worker) && return
+    if !process_exited(worker)
         kill(worker) # This gives the worker a chance to clean up
         timedwait(() -> process_exited(worker), 2.0; pollint=0.01)
     end
@@ -253,7 +254,7 @@ function reset_session!(x::JuliaSession)::JuliaSession
     end
     script = repl_worker_script(;x.sentinel, x.error_sentinel, startup=ifelse(x.use_revise,REVISE_STARTUP,""))
     try
-        julia = setenv(Cmd([x.julia_cmd..., "--project=$(pwd)", "-e", script]), x.worker_env; dir=pwd)
+        julia = setenv(Cmd([x.julia_cmd; "--project=$(pwd)"; "-e"; script]), x.worker_env; dir=pwd)
         cmd = pipeline(
             # `detach` puts the worker in its own process group. See `kill_worker_group`.
             Sys.iswindows() ? julia : detach(julia);
@@ -261,9 +262,11 @@ function reset_session!(x::JuliaSession)::JuliaSession
             stdout = x.worker_out,
             stderr = x.worker_err,
         )
-        x.worker = run(cmd; wait=false)
-        x.worker_pid = getpid(x.worker)
-        @lock WORKER_PIDS_LOCK push!(WORKER_PIDS, x.worker_pid)
+        worker = run(cmd; wait=false)
+        x.worker = worker
+        worker_pid = getpid(worker)
+        x.worker_pid = worker_pid
+        @lock WORKER_PIDS_LOCK push!(WORKER_PIDS, worker_pid)
         # Close our copies of the worker's ends of the pipes. Otherwise, writing to a worker
         # that has died would wait forever instead of failing.
         close(x.worker_in.out)

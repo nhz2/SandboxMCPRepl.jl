@@ -33,6 +33,7 @@ using SandboxMCPRepl:
 using Random: RandomDevice
 
 using Aqua: Aqua
+using JET: JET
 
 const MCP = SandboxMCPRepl.MCP
 const JSON = MCP.JSON
@@ -46,6 +47,12 @@ Aqua.test_project_extras(SandboxMCPRepl)
 Aqua.test_stale_deps(SandboxMCPRepl)
 Aqua.test_piracies(SandboxMCPRepl)
 Aqua.test_persistent_tasks(SandboxMCPRepl)
+
+@testset "JET" begin
+    for mode in (:basic, :typo)
+        JET.test_package(SandboxMCPRepl; target_modules=(SandboxMCPRepl, MCP), mode)
+    end
+end
 
 @testset "LimitedOutput" begin
     @test LimitedOutput() isa LimitedOutput
