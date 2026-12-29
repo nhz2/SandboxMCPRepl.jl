@@ -8,8 +8,8 @@ using SandboxMCPRepl:
     EvalResults,
     LimitedOutput,
     append_out!,
-    out_endswith,
-    drop_end!,
+    EvalOutput,
+    finish!,
     nbytes,
     nice_string,
     log_string,
@@ -51,29 +51,15 @@ Aqua.test_persistent_tasks(SandboxMCPRepl)
     @test LimitedOutput() isa LimitedOutput
     a = LimitedOutput()
     @test iszero(nbytes(a))
-    @test out_endswith(a, UInt8[])
-    @test !out_endswith(a, UInt8[0x00])
     append_out!(a, UInt8[])
     @test iszero(nbytes(a))
     @test nice_string(a) == ""
     append_out!(a, UInt8[0x00])
     @test nice_string(a) == "\0"
     @test isone(nbytes(a))
-    @test out_endswith(a, UInt8[])
-    @test out_endswith(a, UInt8[0x00])
-    @test !out_endswith(a, UInt8[0x01])
-    @test !out_endswith(a, UInt8[0x00, 0x00])
     append_out!(a, UInt8[0x01])
     @test nice_string(a) == "\0\x01"
     @test nbytes(a) == 2
-    @test out_endswith(a, UInt8[])
-    @test !out_endswith(a, UInt8[0x00])
-    @test out_endswith(a, UInt8[0x01])
-    @test !out_endswith(a, UInt8[0x00, 0x00])
-    @test out_endswith(a, UInt8[0x00, 0x01])
-    drop_end!(a, 1)
-    @test nbytes(a) == 1
-    @test nice_string(a) == "\0"
 
     # Test truncated
     a = LimitedOutput(;out_limit = 3)
@@ -88,21 +74,40 @@ Aqua.test_persistent_tasks(SandboxMCPRepl)
     @test nice_string(a) == "\0\x01\x02\n... 254 BYTES TRUNCATED ...\nBCD\n 254 BYTES WERE TRUNCATED FROM THE CENTER\n"
     append_out!(a, [0x42, 0x43, 0x44, 0x45])
     @test nice_string(a) == "\0\x01\x02\n... 258 BYTES TRUNCATED ...\nCDE\n 258 BYTES WERE TRUNCATED FROM THE CENTER\n"
-    @test out_endswith(a, [0x44, 0x45])
-    @test !out_endswith(a, [0x44, 0x44])
-    drop_end!(a, 1)
-    @test nice_string(a) == "\0\x01\x02\n... 258 BYTES TRUNCATED ...\nCD\n 258 BYTES WERE TRUNCATED FROM THE CENTER\n"
 
     a = LimitedOutput(;out_limit = 3)
     append_out!(a, [0x41, 0x42, 0x43])
     @test nice_string(a) == "ABC"
     append_out!(a, [0x44])
     @test nice_string(a) == "ABCD"
-    @test out_endswith(a, [0x44])
-    @test out_endswith(a, [0x43, 0x44])
-    @test !out_endswith(a, [0x44, 0x44])
-    drop_end!(a, 2)
-    @test nice_string(a) == "AB"
+end
+@testset "EvalOutput" begin
+    bytes(s) = collect(codeunits(s))
+    sentinels = [bytes("\n<end>\n"), bytes("\n<error>\n")]
+    # The data can be split anywhere
+    for (data, output, found) in (
+            ("abc\n<end>\n", "abc", 1),
+            ("abc\n<error>\n", "abc", 2),
+            ("\n<end>\n", "", 1),
+            ("\n\n<end>\n", "\n", 1),
+            ("abc\n<end>\ndef", "abcdef", 1),
+            ("abc\n<end", "abc\n<end", 0),
+            ("", "", 0),
+        )
+        for i in 0:length(data), j in i:length(data)
+            a = EvalOutput(sentinels; out_limit=100)
+            for part in (data[1:i], data[i+1:j], data[j+1:end])
+                append_out!(a, bytes(part))
+            end
+            @test a.found == found
+            @test nice_string(finish!(a)) == output
+        end
+    end
+    # Sentinels aren't counted as output, even if the output is truncated
+    a = EvalOutput(sentinels; out_limit=3)
+    append_out!(a, bytes("abcdefgh\n<end>\n"))
+    @test nbytes(finish!(a)) == 8
+    @test a.output.last == bytes("fgh")
 end
 @testset "EvalResults" begin
     # Successful eval with stdout only
@@ -285,6 +290,32 @@ end
         @test nice_string(r.out)== "This is a custom struct: test"
         @test !r.worker_died
 
+        # stderr belongs to the eval that printed it
+        reset_session!(x)
+        for n in (4, 10^6), i in 1:20
+            r = eval_session!(x, "print(stderr, 'y'^$n); $i", time_ns()+500*10^9, 2000)
+            @test nice_string(r.out) == "$i"
+            @test nbytes(r.err) == n
+        end
+
+        # Background tasks that keep printing don't delay the result
+        for stream in ("stdout", "stderr")
+            reset_session!(x)
+            eval_session!(x, "@async while true; print($stream, 'b'); yield(); end; 1", time_ns()+60*10^9, 2000)
+            for i in 1:20
+                r = eval_session!(x, "sleep(0.01); 2", time_ns()+60*10^9, 2000)
+                @test !r.timed_out
+                r.timed_out && break
+            end
+        end
+
+        # Redirecting the output for good doesn't hide the end of the eval
+        for stream in ("stdout", "stderr")
+            reset_session!(x)
+            r = eval_session!(x, "redirect_$stream(devnull); 1", time_ns()+60*10^9, 2000)
+            @test !r.timed_out
+        end
+
         # variables should persist
         reset_session!(x)
         r = eval_session!(x, """
@@ -333,7 +364,7 @@ end
         reset_session!(x)
         t = @elapsed r = eval_session!(x, " "^5_000_000, time_ns()+10^7, 2000)
         @test r.timed_out
-        @test t < 5
+        @test t < 15 # A worker that ignores SIGTERM is killed after 5 seconds
     end
     # A program that escaped from the worker's process group keeps its stdin open
     if Sys.islinux()

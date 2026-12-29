@@ -23,6 +23,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - A problem with writing to `--log-dir` is now only a warning. Before, it closed the session and lost the result.
 - Fixed a hang when `julia_eval` was given more than 8 MiB of code.
 - Fixed a hang when a Julia process was stopped before it had read all of a large piece of code.
+- Fixed stderr output from one eval sometimes showing up in the result of the next one.
+- Fixed evals running until the timeout after code redirected stdout without restoring it, or if a background task printed at the wrong moment.
 - `julia_restart` now returns an error if there is no such session.
 - Removed support for MCP version 2025-03-26, because it requires JSON-RPC batches. Clients that ask for it are offered 2025-11-25.
 

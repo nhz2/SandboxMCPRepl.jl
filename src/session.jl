@@ -52,6 +52,8 @@ function repl_worker_script(; sentinel::Vector{UInt8}, error_sentinel::Vector{UI
     $(startup)
     using InteractiveUtils
     using REPL
+    # The code may redirect stdout or stderr, but the sentinels must still reach the server.
+    let original_stdout = stdout, original_stderr = stderr
     while true
         ## READ ##
         local n_to_read = ltoh(read(stdin, Int64))
@@ -85,10 +87,14 @@ function repl_worker_script(; sentinel::Vector{UInt8}, error_sentinel::Vector{UI
                 println(stdout, "\\nERROR PRINTING ERROR")
             end
         end
-        write(stdout, threw ? $(error_sentinel) : $(sentinel))
         flush(stdout)
         flush(stderr)
+        write(original_stdout, threw ? $(error_sentinel) : $(sentinel))
+        flush(original_stdout)
+        write(original_stderr, $(sentinel))
+        flush(original_stderr)
         ## LOOP ##
+    end
     end
     """
 end
@@ -98,8 +104,8 @@ mutable struct JuliaSession
     use_revise::Bool
     project_path::Union{String, Nothing}
     worker_env::Dict{String, String}
-    sentinel::Vector{UInt8} # The worker prints this after running code
-    error_sentinel::Vector{UInt8} # The worker prints this instead if the code threw an error
+    sentinel::Vector{UInt8} # The worker prints this to stdout and stderr after running code
+    error_sentinel::Vector{UInt8} # The worker prints this to stdout instead if the code threw an error
     working::Bool
     fresh::Bool
     worker_in::Pipe
@@ -299,34 +305,43 @@ function append_out!(x::LimitedOutput, data::Vector{UInt8})::LimitedOutput
     x
 end
 
-function out_endswith(x::LimitedOutput, data::Vector{UInt8})::Bool
-    n = length(data)
-    if x.n_missing > 0
-        length(x.last) ≥ n || return false
-    else
-        length(x.last) + length(x.start) ≥ n || return false
+# Collects the output of one eval from stdout or stderr, and looks for the sentinel after it.
+# Programs in the background can print right after the sentinel, so it can be anywhere in
+# the data. What they print is kept as part of the output.
+mutable struct EvalOutput
+    const output::LimitedOutput
+    const sentinels::Vector{Vector{UInt8}}
+    held::Vector{UInt8} # The end of the data so far, which could be the start of a sentinel
+    found::Int # The index of the sentinel that was found, or 0
+end
+EvalOutput(sentinels; out_limit) = EvalOutput(LimitedOutput(;out_limit), sentinels, UInt8[], 0)
+
+function append_out!(x::EvalOutput, data::Vector{UInt8})::EvalOutput
+    if x.found != 0
+        append_out!(x.output, data)
+        return x
     end
-    n_in_last = min(n, length(x.last))
-    @view(x.last[end-n_in_last+1:end]) == @view(data[end-n_in_last+1:end]) || return false
-    n_in_start = n - n_in_last
-    @view(x.start[end-n_in_start+1:end]) == @view(data[1:n_in_start]) || return false
-    true
+    data = [x.held; data]
+    for (i, sentinel) in enumerate(x.sentinels)
+        range = findfirst(sentinel, data)
+        isnothing(range) && continue
+        x.found = i
+        x.held = UInt8[]
+        append_out!(x.output, data[begin:first(range)-1])
+        append_out!(x.output, data[last(range)+1:end])
+        return x
+    end
+    n_held = min(length(data), maximum(length, x.sentinels) - 1)
+    x.held = data[end-n_held+1:end]
+    append_out!(x.output, data[begin:end-n_held])
+    x
 end
 
-# Used to remove the sentinel
-function drop_end!(x::LimitedOutput, n::Int)::LimitedOutput
-    @assert n ≤ length(x.start) + x.n_missing + length(x.last)
-    n_in_last = min(n, length(x.last))
-    n_in_missing = min(n-n_in_last, x.n_missing)
-    n_in_start = n-n_in_last-n_in_missing
-    for i in 1:n_in_last
-        pop!(x.last)
-    end
-    x.n_missing -= n_in_missing
-    for i in 1:n_in_start
-        pop!(x.start)
-    end
-    x
+# Returns the output when no more data is expected
+function finish!(x::EvalOutput)::LimitedOutput
+    append_out!(x.output, x.held)
+    x.held = UInt8[]
+    x.output
 end
 
 function nbytes(x::LimitedOutput)::Int64
@@ -434,8 +449,8 @@ function eval_session!(should_stop, x::JuliaSession, code::String, deadline::UIn
     @assert !in_writer.writing_flag[]
     time_left() = (deadline - time_ns())%Int64
     event_channel = x.event_channel
-    out = LimitedOutput(;out_limit)
-    err = LimitedOutput(;out_limit)
+    out = EvalOutput([x.sentinel, x.error_sentinel]; out_limit)
+    err = EvalOutput([x.sentinel]; out_limit)
     if time_left() > 0
         put!(in_writer.channel, collect(codeunits(code)))
     end
@@ -481,16 +496,11 @@ function eval_session!(should_stop, x::JuliaSession, code::String, deadline::UIn
             # Use the same exit code as a shell if the worker was killed by a signal.
             exitcode = Base.process_signaled(worker) ? 128 + worker.termsignal : worker.exitcode
             clean_up_session!(x)
-            return EvalResults(out, err, timed_out, true, exitcode, false)
+            return EvalResults(finish!(out), finish!(err), timed_out, true, exitcode, false)
         end
         process_event(take_event!(event_channel))
-        if !in_writer.writing_flag[] && !timed_out
-            for (sentinel, threw) in ((x.sentinel, false), (x.error_sentinel, true))
-                if out_endswith(out, sentinel)
-                    drop_end!(out, length(sentinel))
-                    return EvalResults(out, err, false, false, 0, threw)
-                end
-            end
+        if !in_writer.writing_flag[] && !timed_out && out.found != 0 && err.found != 0
+            return EvalResults(finish!(out), finish!(err), false, false, 0, out.found == 2)
         end
     end
 end
