@@ -27,7 +27,7 @@ All agents using the same server, including subagents, share the sessions by nam
 
 ### Claude Code plugin
 
-This repo is a Claude Code plugin that runs the MCP server in a [bubblewrap](https://github.com/containers/bubblewrap) sandbox with network access blocked and read-write file access limited to the project directory and Claude Code's scratchpads. Requires `julia` on PATH and `bwrap`.
+This repo is a Claude Code plugin that runs the MCP server in a [bubblewrap](https://github.com/containers/bubblewrap) sandbox with network access blocked and read-write file access limited to the project directory. Requires `julia` on PATH and `bwrap`.
 
 GPU packages like CUDA.jl can work inside the sandbox: the launcher binds the NVIDIA device nodes (`/dev/nvidia*`, and `/dev/dxg` on WSL2) into the sandbox when present. Note this is a deliberate hole in the isolation — the agent gets direct, unsandboxed access to the GPU devices and driver.
 
@@ -36,12 +36,11 @@ GPU packages like CUDA.jl can work inside the sandbox: the launcher binds the NV
 /plugin install julia-repl@nhz2-plugins
 ```
 
-The sandbox creates `agent-depot` (the Julia depot, with the precompile cache) and `agent-logs` directories in the project directory; you may want to add them to `.gitignore`.
+The sandbox creates `agent-depot` (the Julia depot, with the precompile cache and the agent's scratch files) and `agent-logs` directories in the project directory; you may want to add them to `.gitignore`.
 
 The launcher can be configured with environment variables, for example via the `"env"` key of `~/.claude/settings.json` or a project's `.claude/settings.json`:
 
 - `SANDBOX_JULIA_MCP_JULIA` — Julia executable to use (default: `julia` from PATH).
-- `SANDBOX_JULIA_MCP_SCRATCH` — extra directory the sandbox gets read-write access to. The default under Claude Code is `/tmp/claude-$UID/s`, which contains the scratchpads of all your Claude Code sessions, including those of other projects. Set it to an empty string to share no extra directory.
 
 ### Codex plugin
 

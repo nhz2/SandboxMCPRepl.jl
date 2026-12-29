@@ -12,7 +12,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - Added the `julia_close_session` tool.
 - Tool calls now run at the same time, so a long `julia_eval` no longer blocks other subagents.
 - `julia_restart` can now stop a session that is running code.
-- The sandbox now has read-write access to Claude Code's scratchpad directories. This can be changed with `SANDBOX_JULIA_MCP_SCRATCH`.
+- The server now tells agents to save scratch files in `agent-depot`, because the sandbox can't see their usual scratch directories.
 - `JULIA_LOAD_PATH` can now be set for worker sessions with `--env`. Previously it was ignored.
 - Replaced the ModelContextProtocol.jl dependency with a small built-in MCP server.
 - Cancelling a tool call now works. Cancelling a running `julia_eval` stops its Julia process.
