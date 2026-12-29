@@ -96,16 +96,20 @@ end
 A tool that the client can call.
 
 `handler` takes a dictionary of arguments and a [`Call`](@ref), and returns a
-[`ToolResult`](@ref). Handlers can run at the same time on different threads, so they must
-lock any shared data that can change.
+[`ToolResult`](@ref), or a `Task` or `Channel` that a `ToolResult` can be fetched from.
+
+Handlers are called one at a time, in the order that the client sent the calls, and no
+other message is handled until the handler returns. So a slow tool must do its work in a task.
+Tasks can run at the same time on different threads. Data that is only used by handlers
+doesn't need a lock, but data that is shared with a task does.
 
 If the tool fails in a way that the AI model should know about, return a `ToolResult` with
 `is_error` set. An exception means there is a bug or something is broken on the server. It
 is logged, and the client is only told that there was an internal error.
 
-A slow handler should check `is_cancelled(call)` and stop early if it is true. If the
-handler does something that depends on whether the client gets the result, it should
-call `finish!(call)` first to find out.
+The task should check `is_cancelled(call)` and stop early if it is true. If it does
+something that depends on whether the client gets the result, it should call
+`finish!(call)` first to find out.
 
 `read_only` tells the client that the tool doesn't change anything.
 """
@@ -163,7 +167,7 @@ are fine.
 """
 function check_arguments(tool::Tool, arguments::Dict{String, Any})::Union{String, Nothing}
     for name in keys(arguments)
-        any(p -> p.name == name, tool.parameters) || return "unknown argument: $(name)"
+        any(p -> p.name == name, tool.parameters) || return "unknown argument: $(name). Description of $(tool.name):\n$(tool.description)"
     end
     for p in tool.parameters
         if !haskey(arguments, p.name)
@@ -175,7 +179,7 @@ function check_arguments(tool::Tool, arguments::Dict{String, Any})::Union{String
     nothing
 end
 
-function call_tool(server::Server, params::Dict{String, Any}, call::Call)::ToolResult
+function call_tool(server::Server, params::Dict{String, Any}, call::Call)::Union{ToolResult, Task, Channel{ToolResult}}
     name = get(params, "name", nothing)
     name isa String || throw(RPCError(INVALID_PARAMS, "The tool name must be a string"))
     idx = findfirst(t -> t.name == name, server.tools)
@@ -188,7 +192,7 @@ function call_tool(server::Server, params::Dict{String, Any}, call::Call)::ToolR
     problem = check_arguments(tool, given)
     isnothing(problem) || return ToolResult("Error: " * problem, true)
     defaults = Dict{String, Any}(p.name => p.default for p in tool.parameters if !isnothing(p.default))
-    tool.handler(merge(defaults, given), call)::ToolResult
+    tool.handler(merge(defaults, given), call)::Union{ToolResult, Task, Channel{ToolResult}}
 end
 
 """
@@ -248,21 +252,33 @@ function rpc_error(e)::RPCError
     RPCError(INTERNAL_ERROR, "Internal error")
 end
 
+function send_tool_result(connection::Connection, id::RequestId, result::ToolResult)
+    send_result(connection, id, Dict{String, Any}(
+        "content" => [Dict{String, Any}("type" => "text", "text" => result.text)],
+        "isError" => result.is_error,
+    ))
+end
+
 function start_call(connection::Connection, id::RequestId, params::Dict{String, Any})
     call = Call(id)
-    # The task needs the lock to remove the call, so it can't do that before we add it.
-    @lock connection.calls_lock begin
-        connection.calls[call] = Threads.@spawn run_call(connection, call, params)
+    result = call_tool(connection.server, params, call)
+    if result isa ToolResult
+        send_tool_result(connection, id, result)
+    else
+        # The new task needs the lock to remove the call, so it can't do that before we add it.
+        @lock connection.calls_lock begin
+            connection.calls[call] = Threads.@spawn finish_call(connection, call, result)
+        end
     end
 end
 
-function run_call(connection::Connection, call::Call, params::Dict{String, Any})
+"""
+Wait for the `pending` result of a slow tool call, and then respond to the call.
+"""
+function finish_call(connection::Connection, call::Call, pending::Union{Task, Channel{ToolResult}})
     try
-        result = call_tool(connection.server, params, call)
-        finish!(call) && send_result(connection, call.id, Dict{String, Any}(
-            "content" => [Dict{String, Any}("type" => "text", "text" => result.text)],
-            "isError" => result.is_error,
-        ))
+        result = fetch(pending)::ToolResult
+        finish!(call) && send_tool_result(connection, call.id, result)
     catch e
         err = rpc_error(e) # This logs the exception even if the call was cancelled
         finish!(call) && send_error(connection, call.id, err)
@@ -297,9 +313,9 @@ end
 """
     handle_line(connection::Connection, line::String)
 
-Handle one line of input. Tool calls are started in a new task, and everything else is
-done right away. This makes sure that a call has been started before we handle a later
-message that cancels it.
+Handle one line of input. Everything is done right away, except for the tasks of slow tool
+calls. This makes sure that a call has been started before we handle a later message, such
+as one that cancels it.
 """
 function handle_line(connection::Connection, line::String)::Nothing
     id = nothing
@@ -346,9 +362,9 @@ end
 Read messages from `input` and write responses to `output`. When `input` is closed, the
 client is gone, so this cancels the calls that are still running and returns.
 
-Each tool call runs in its own task, possibly on another thread, so a slow call doesn't
-hold up other messages. The responses go through a channel, and only this function writes
-to `output`, so responses never get mixed together.
+Slow tool calls run in their own tasks, possibly on other threads, so they don't hold up
+other messages. The responses go through a channel, and only this function writes to
+`output`, so responses never get mixed together.
 """
 function serve(server::Server, input::IO, output::IO)
     connection = Connection(server)

@@ -170,6 +170,17 @@ start_eval(client::Client, code; arguments...) =
 
 eval_code(client::Client, code; arguments...) = finish(start_eval(client, code; arguments...))
 
+# Sessions have to be created before they can be used, and need different names.
+const SESSION_COUNT = Ref(0)
+new_session_options() = (; name = "session-$(SESSION_COUNT[] += 1)", env_path = mktempdir())
+
+"Create a session with its own project and return its name."
+function new_session(client::Client)
+    options = new_session_options()
+    @test !is_error(call_tool(client, "julia_create_session"; options...))
+    return options.name
+end
+
 is_error(result::Py) = pyconvert(Bool, result.is_error)
 output(result::Py) = join(pyconvert(String, item.text) for item in result.content)
 
@@ -222,6 +233,14 @@ notify(server::RawServer, method; params...) =
 
 request_eval(server::RawServer, id, code; arguments...) =
     request(server, id, "tools/call"; name = "julia_eval", arguments = pydict(; code, arguments...))
+
+"Create a session with its own project, using request `id`, and return its name."
+function new_session(server::RawServer, id)
+    options = new_session_options()
+    request(server, id, "tools/call"; name = "julia_create_session", arguments = pydict(; options...))
+    @test !is_tool_error(receive_answer(server, id))
+    return options.name
+end
 
 cancel(server::RawServer, id) =
     notify(server, "notifications/cancelled"; requestId = id, reason = "test")

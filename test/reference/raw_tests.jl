@@ -173,14 +173,14 @@ end
 
 @testset "cancellation" begin
     server = initialized_server()
-    env_path = mktempdir()
+    session = new_session(server, "create")
 
     @testset "a waiting request" begin
         started, gate, ran = tempname(), tempname(), tempname()
         code = "x = 1\n" * announce(started, "getpid()") * await_file(gate)
-        request_eval(server, "running", code; env_path)
+        request_eval(server, "running", code; session)
         wait_for(() -> isfile(started), "the eval to start")
-        request_eval(server, "waiting", "touch($(repr(ran)))"; env_path)
+        request_eval(server, "waiting", "touch($(repr(ran)))"; session)
         cancel(server, "waiting")
         request(server, "ping", "ping")
         receive_answer(server, "ping")
@@ -188,7 +188,7 @@ end
         @test !is_tool_error(receive_answer(server, "running"))
 
         # It never runs, and the session is fine, because its running eval wasn't cancelled.
-        request_eval(server, "after waiting", print_defined("x"); env_path)
+        request_eval(server, "after waiting", print_defined("x"); session)
         @test occursin("x defined: true", tool_output(receive_answer(server, "after waiting")))
         @test !isfile(ran)
     end
@@ -196,16 +196,16 @@ end
     @testset "a finished request" begin
         cancel(server, "running")
         cancel(server, "after waiting")
-        request_eval(server, "after finished", print_defined("x"); env_path)
+        request_eval(server, "after finished", print_defined("x"); session)
         @test occursin("x defined: true", tool_output(receive_answer(server, "after finished")))
     end
 
     @testset "a running request" begin
         started = tempname()
-        request_eval(server, "cancelled", announce(started, "getpid()") * "sleep(600)"; env_path)
+        request_eval(server, "cancelled", announce(started, "getpid()") * "sleep(600)"; session)
         wait_for(() -> isfile(started), "the eval to start")
         # This one waits for the same session, and isn't cancelled itself.
-        request_eval(server, "next", print_defined("x"); env_path)
+        request_eval(server, "next", print_defined("x"); session)
         cancel(server, "cancelled")
         cancel(server, "cancelled")
         @test occursin("x defined: false", tool_output(receive_answer(server, "next")))
@@ -216,19 +216,19 @@ end
     @testset "a request that was only just sent" begin
         # Both messages are in one write, so the cancellation arrives as early as it can.
         for i in 1:10
-            arguments = pydict(; code = "sleep(600)", env_path)
+            arguments = pydict(; code = "sleep(600)", session)
             params = pydict(; name = "julia_eval", arguments)
             cancelled = pydict(requestId = "early $i")
             send(server, message(; id = "early $i", method = "tools/call", params) *
                          message(; method = "notifications/cancelled", params = cancelled))
         end
-        request_eval(server, "after early", "println(\"fine\")"; env_path)
+        request_eval(server, "after early", "println(\"fine\")"; session)
         @test occursin("fine", tool_output(receive_answer(server, "after early")))
     end
 
     shut_down(server)
     # Receivers of cancellation notifications SHOULD not send a response for the request.
-    @test answered_ids(server) == ["init", "ping", "running", "after waiting",
+    @test answered_ids(server) == ["init", "create", "ping", "running", "after waiting",
         "after finished", "next", "after early"]
 end
 
@@ -243,7 +243,7 @@ end
             idle, busy = initialized_server(), initialized_server()
             started = tempname()
             code = announce(started, "getpid()") * "while true end"
-            request_eval(busy, "endless", code; env_path = mktempdir())
+            request_eval(busy, "endless", code; session = new_session(busy, "create"))
             wait_for(() -> isfile(started), "the eval to start")
             for server in (idle, busy)
                 stop(server)

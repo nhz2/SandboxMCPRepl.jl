@@ -123,19 +123,15 @@ function JuliaSession(;
     sentinel = [codeunits("\n__JULIA-MCP-SENTINEL__"); random_letters; UInt8('\n');]
     error_sentinel = [codeunits("\n__JULIA-MCP-ERROR-SENTINEL__"); random_letters; UInt8('\n');]
     worker_env = let
-        d = merge(
-            copy(ENV),
-            Dict(
-                "LINES" => "$(display_lines)",
-                "COLUMNS" => "300",
-            ),
-            worker_env,
-        )
+        d = copy(ENV)
         # Remove JULIA_LOAD_PATH so the worker uses the default (@, @v#.#, @stdlib).
         # The MCP server launcher may set this to restrict loads to its own project,
         # but the worker needs access to stdlibs and its own project environment.
+        # It can still be set explicitly with `worker_env`.
         delete!(d, "JULIA_LOAD_PATH")
-        d
+        d["LINES"] = "$(display_lines)"
+        d["COLUMNS"] = "300"
+        merge!(d, worker_env)
     end
     JuliaSession(
         copy(julia_cmd),
@@ -412,12 +408,12 @@ function take_event!(event_channel::Channel{Pair{Symbol, Vector{UInt8}}})
 end
 
 """
-    eval_session!(is_cancelled, x::JuliaSession, code::String, deadline::UInt64, out_limit::Int64)::EvalResults
+    eval_session!(should_stop, x::JuliaSession, code::String, deadline::UInt64, out_limit::Int64)::EvalResults
 
-Run `code` in the session's worker. If the code runs past the `deadline`, or `is_cancelled()`
+Run `code` in the session's worker. If the code runs past the `deadline`, or `should_stop()`
 becomes true, the worker is killed and the session is cleaned up.
 """
-function eval_session!(is_cancelled, x::JuliaSession, code::String, deadline::UInt64, out_limit::Int64)::EvalResults
+function eval_session!(should_stop, x::JuliaSession, code::String, deadline::UInt64, out_limit::Int64)::EvalResults
     @assert x.working
     @assert out_limit ≥ 256
     in_writer = x.in_writer
@@ -457,7 +453,7 @@ function eval_session!(is_cancelled, x::JuliaSession, code::String, deadline::UI
         nothing
     end
     while true
-        if is_cancelled()
+        if should_stop()
             kill_worker_group(worker_pid)
         elseif time_left() ≤ 0 && !timed_out
             timed_out = true
@@ -493,9 +489,3 @@ function eval_session!(is_cancelled, x::JuliaSession, code::String, deadline::UI
 end
 eval_session!(x::JuliaSession, code::String, deadline::UInt64, out_limit::Int64) =
     eval_session!(Returns(false), x, code, deadline, out_limit)
-
-function gen_log_path(log_dir::String, env_path::String)
-    p = relpath(abspath(env_path), abspath(log_dir))
-    p_safe = replace(p, "/"=>"-s", "\\"=>"-b", ":"=>"-c", "-"=>"--" )
-    joinpath(log_dir, "env_$(p_safe)_$(Dates.format(Dates.now(), "yyyy-mm-dd_HH-MM-SS-sss")).log")
-end

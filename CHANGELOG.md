@@ -6,17 +6,22 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## Unreleased
 
+- BREAKING: Sessions are now created with the new `julia_create_session` tool, and `julia_eval` and `julia_restart` take a session name instead of `env_path`.
+- Sessions can set the number of threads and environment variables, and can be persistent or start a new process for every call.
+- Added the `julia_close_session` tool.
+- Tool calls now run at the same time, so a long `julia_eval` no longer blocks other subagents.
+- `julia_restart` can now stop a session that is running code.
+- `JULIA_LOAD_PATH` can now be set for worker sessions with `--env`. Previously it was ignored.
 - Replaced the ModelContextProtocol.jl dependency with a small built-in MCP server.
-- Cancelling a tool call now works. Cancelling a running `julia_eval` closes its session.
+- Cancelling a tool call now works. Cancelling a running `julia_eval` stops its Julia process.
 - When the client disconnects or the server is terminated, running evals are now stopped right away.
 - Timeouts are now enforced when the code has started other programs. Those programs are also killed.
 - `julia_eval` results are now marked as errors if the code throws an error, times out, or makes the worker exit.
-- Invalid arguments now return a clear error, and no longer close the session. This includes misspelled argument names.
+- Invalid arguments now return a clear error, and no longer stop the Julia process. This includes misspelled argument names.
 - Problems inside the server, such as a worker that can't be started, are now logged to stderr and returned as a JSON-RPC "Internal error" instead of a tool result.
 - A problem with writing to `--log-dir` is now only a warning. Before, it closed the session and lost the result.
 - Fixed a hang when `julia_eval` was given more than 8 MiB of code.
-- `julia_restart` now returns an error if there is no session for `env_path`.
-- `dir` and `dir/` are now the same session.
+- `julia_restart` now returns an error if there is no such session.
 - Removed support for MCP version 2025-03-26, because it requires JSON-RPC batches. Clients that ask for it are offered 2025-11-25.
 
 ## [v0.3.2](https://github.com/nhz2/SandboxMCPRepl.jl/tree/v0.3.2) - 2026-09-07
