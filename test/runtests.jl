@@ -328,6 +328,25 @@ end
         clean_up_session!(x)
     end
 
+    # The worker is killed before it has read all of the code
+    for i in 1:3
+        reset_session!(x)
+        t = @elapsed r = eval_session!(x, " "^5_000_000, time_ns()+10^7, 2000)
+        @test r.timed_out
+        @test t < 5
+    end
+    # A program that escaped from the worker's process group keeps its stdin open
+    if Sys.islinux()
+        reset_session!(x)
+        eval_session!(x, """
+            run(pipeline(`setsid sleep 15`; stdin=RawFD(0)); wait=false)
+            @async (sleep(0.2); run(`kill -STOP \$(getpid())`))
+        """, time_ns()+600*10^9, 2000)
+        sleep(1)
+        t = @elapsed r = @test_logs (:warn, r"holding the worker's stdin open") eval_session!(x, " "^5_000_000, time_ns()+10^8, 2000)
+        @test r.timed_out
+        @test t < 12
+    end
     # Programs started by the worker don't delay the timeout
     if Sys.isunix()
         x = JuliaSession()

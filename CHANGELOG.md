@@ -22,6 +22,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - Problems inside the server, such as a worker that can't be started, are now logged to stderr and returned as a JSON-RPC "Internal error" instead of a tool result.
 - A problem with writing to `--log-dir` is now only a warning. Before, it closed the session and lost the result.
 - Fixed a hang when `julia_eval` was given more than 8 MiB of code.
+- Fixed a hang when a Julia process was stopped before it had read all of a large piece of code.
 - `julia_restart` now returns an error if there is no such session.
 - Removed support for MCP version 2025-03-26, because it requires JSON-RPC batches. Clients that ask for it are offered 2025-11-25.
 

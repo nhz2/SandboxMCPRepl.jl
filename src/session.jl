@@ -204,12 +204,16 @@ end
 
 # If a step fails, this logs a warning and leaks something, instead of crashing the server.
 function clean_up_session!(x::JuliaSession)
-    # Stop the worker first. Closing `worker_in` can block while the worker is alive and
-    # not reading from it.
+    # Stop the worker first. Closing `worker_in` waits until everything is written or nobody
+    # can read it anymore.
     warn_on_error(() -> stop_worker!(x), "stop a worker")
     x.worker = nothing
     x.worker_pid = nothing
-    warn_on_error(() -> close(x.worker_in), "close a worker's stdin")
+    worker_in = x.worker_in
+    closing = Threads.@spawn warn_on_error(() -> close(worker_in), "close a worker's stdin")
+    if timedwait(() -> istaskdone(closing), 2.0; pollint=0.001) !== :ok
+        @warn "A program started by a worker is still holding the worker's stdin open"
+    end
     x.worker_in = Pipe()
     in_writer = x.in_writer
     isnothing(in_writer) || close(in_writer.channel)
@@ -254,6 +258,11 @@ function reset_session!(x::JuliaSession)::JuliaSession
         x.worker = run(cmd; wait=false)
         x.worker_pid = getpid(x.worker)
         @lock WORKER_PIDS_LOCK push!(WORKER_PIDS, x.worker_pid)
+        # Close our copies of the worker's ends of the pipes. Otherwise, writing to a worker
+        # that has died would wait forever instead of failing.
+        close(x.worker_in.out)
+        close(x.worker_out.in)
+        close(x.worker_err.in)
         sleep(0.1)
         spawn_reader(:err, x.event_channel, x.worker_err)
         spawn_reader(:out, x.event_channel, x.worker_out)
@@ -465,8 +474,6 @@ function eval_session!(should_stop, x::JuliaSession, code::String, deadline::UIn
             # Programs started by the worker can keep its stdout and stderr open.
             kill_worker_group(worker_pid)
             # Drain stdout and stderr. Some programs can't be killed, so don't wait forever.
-            close(x.worker_out.in)
-            close(x.worker_err.in)
             local drain_deadline = time_ns() + 2*UInt64(10)^9
             while (!out_eof || !err_eof) && time_ns() < drain_deadline
                 process_event(take_event!(event_channel))
