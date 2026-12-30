@@ -13,11 +13,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - Tool calls now run at the same time, so a long `julia_eval` no longer blocks other subagents.
 - Evals and restarts in the same session run in the order they were sent. To interrupt running code, cancel the eval or close the session.
 - The server now tells agents to save scratch files in `agent-depot`, because the sandbox can't see their usual scratch directories.
-- `JULIA_LOAD_PATH` can now be set for worker sessions with `--env`. Previously it was ignored.
 - Replaced the ModelContextProtocol.jl dependency with a small built-in MCP server.
 - Cancelling a tool call now works. Cancelling a running `julia_eval` stops its Julia process.
 - When the client disconnects or the server is terminated, running evals are now stopped right away.
-- Timeouts are now enforced when the code has started other programs. Those programs are also killed.
+- Timeouts are now enforced when the code has started other programs. On Linux 6.9 and later, those programs are also stopped.
+- Julia processes, and the programs they started, now get a SIGTERM and time to clean up before they are killed.
 - `julia_eval` results are now marked as errors if the code throws an error, times out, or makes the worker exit.
 - Invalid arguments now return a clear error, and no longer stop the Julia process. This includes misspelled argument names.
 - Problems inside the server, such as a worker that can't be started, are now logged to stderr and returned as a JSON-RPC "Internal error" instead of a tool result.
@@ -25,7 +25,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - Fixed a hang when `julia_eval` was given more than 8 MiB of code.
 - Fixed a hang when a Julia process was stopped before it had read all of a large piece of code.
 - Fixed stderr output from one eval sometimes showing up in the result of the next one.
-- Fixed evals running until the timeout after code redirected stdout without restoring it, or if a background task printed at the wrong moment.
+- Fixed evals running until the timeout if a background task printed at the wrong moment.
 - The default `--out-limit` is now 10,000 instead of 20,000, so that results stay under the size where Claude Code saves them to a file.
 
 ## [v0.3.2](https://github.com/nhz2/SandboxMCPRepl.jl/tree/v0.3.2) - 2026-09-07

@@ -39,6 +39,13 @@ using JET: JET
 const MCP = SandboxMCPRepl.MCP
 const JSON = MCP.JSON
 
+# True if programs started by a worker are killed with it. See `SandboxMCPRepl.open_pidfd`.
+const GROUP_KILL = Sys.islinux() &&
+    VersionNumber(match(r"^\d+\.\d+", read("/proc/sys/kernel/osrelease", String)).match) ≥ v"6.9"
+
+# True if the process is running. Zombies don't count.
+is_running(pid) = success(pipeline(`ps -o stat= -p $(pid)`, `grep -qv Z`))
+
 @testset "SandboxMCPRepl" begin
 
 Aqua.test_ambiguities(SandboxMCPRepl)
@@ -317,13 +324,6 @@ end
             end
         end
 
-        # Redirecting the output for good doesn't hide the end of the eval
-        for stream in ("stdout", "stderr")
-            reset_session!(x)
-            r = eval_session!(x, "redirect_$stream(devnull); 1", time_ns()+60*10^9, 2000)
-            @test !r.timed_out
-        end
-
         # variables should persist
         reset_session!(x)
         r = eval_session!(x, """
@@ -390,11 +390,44 @@ end
     if Sys.isunix()
         x = JuliaSession()
         reset_session!(x)
-        t = @elapsed r = eval_session!(x, "print(2); run(`sleep 60`)", time_ns()+3*10^9, 2000)
+        t = @elapsed r = eval_session!(x, "print(2); run(`sleep 30`)", time_ns()+3*10^9, 2000)
         @test r.timed_out
         @test t < 20
-        @test x.worker_pid === nothing
-        @test isempty(SandboxMCPRepl.WORKER_PIDS)
+        @test x.worker === nothing
+        @test isempty(SandboxMCPRepl.WORKERS)
+
+        # Programs are killed even if the worker has already exited by itself
+        for stop in (clean_up_session!, x -> eval_session!(x, "1", time_ns()+500*10^9, 2000))
+            reset_session!(x)
+            worker = x.worker
+            r = eval_session!(x, """
+                p = run(`sleep 30`; wait=false)
+                @async (sleep(0.5); exit(3))
+                print(getpid(p))
+                nothing
+            """, time_ns()+500*10^9, 2000)
+            child = parse(Int, only(match(r"^(\d+)nothing$", nice_string(r.out))))
+            @test timedwait(() -> process_exited(worker), 20.0) === :ok
+            @test is_running(child)
+            stop(x)
+            @test timedwait(() -> !is_running(child), 5.0) === :ok broken=!GROUP_KILL
+            # Killing it again does nothing
+            SandboxMCPRepl.signal_worker(worker, Base.SIGKILL)
+            @test worker.exitcode == 3
+            @test worker.termsignal == 0
+        end
+
+        # Only the worker is killed if pidfds aren't supported
+        reset_session!(x)
+        worker = x.worker
+        pidfd = SandboxMCPRepl.WORKERS[worker]
+        @test (pidfd != -1) == GROUP_KILL
+        pidfd == -1 || SandboxMCPRepl.close_pidfd(pidfd)
+        SandboxMCPRepl.WORKERS[worker] = -1
+        SandboxMCPRepl.signal_worker(worker, Base.SIGKILL)
+        @test timedwait(() -> process_exited(worker), 5.0) === :ok
+        @test worker.termsignal == Base.SIGKILL
+        clean_up_session!(x)
 
         # A worker that was killed has the same exit code as in a shell
         reset_session!(x)
@@ -852,10 +885,10 @@ end
         @test isempty(SESSIONS)
 
         # Options are applied
-        load_path = Sys.iswindows() ? "@;@stdlib" : "@:@stdlib"
-        @test !create_session("opts"; threads="3", env_vars=Dict("MY_TEST_VAR" => "a=b", "JULIA_LOAD_PATH" => load_path)).is_error
+        # except that JULIA_LOAD_PATH is ignored
+        @test !create_session("opts"; threads="3", env_vars=Dict("MY_TEST_VAR" => "a=b", "JULIA_LOAD_PATH" => "@")).is_error
         options = "(Threads.nthreads(), ENV[\"MY_TEST_VAR\"], LOAD_PATH)"
-        expected = "(3, \"a=b\", [\"@\", \"@stdlib\"])"
+        expected = "(3, \"a=b\", [\"@\", \"@v#.#\", \"@stdlib\"])"
         @test startswith(handler_eval(options; session="opts"), expected)
         # and kept after a restart
         restart("opts")
@@ -1012,7 +1045,7 @@ end
         end
         @test fetch(last(checks)[1]).text == "4"
         close_all_sessions()
-        @test isempty(SandboxMCPRepl.WORKER_PIDS) # Nothing leaked
+        @test isempty(SandboxMCPRepl.WORKERS) # Nothing leaked
     finally
         close_all_sessions()
     end
@@ -1358,9 +1391,6 @@ function with_server(f; args=String[])
     end
 end
 
-# True if the process is running. Zombies don't count.
-is_running(pid) = success(pipeline(`ps -o stat= -p $(pid)`, `grep -qv Z`))
-
 # Wait for the code of an eval to write its pid to a file
 function read_pid(file)
     timedwait(() -> isfile(file) && endswith(read(file, String), "\n"), 60.0; pollint=0.01)
@@ -1435,10 +1465,14 @@ Sys.isunix() && @testset "cancel julia_eval" begin
                 "sleep(100)",
                 "while true end",
                 "while true println(1) end",
-                "run(`sh -c \"echo \\\$\\\$ > $(dir)/child; sleep 100\"`)",
+                "run(`sh -c \"echo \\\$\\\$ > $(dir)/child; sleep 30\"`)",
+                # Ignores SIGTERM
+                "run(`sh -c \"trap '' TERM; echo \\\$\\\$ > $(dir)/child; sleep 30\"`)",
             ))
+            rm(joinpath(dir, "child"); force=true)
             file = joinpath(dir, "pid$(i)")
-            s.call(i, "julia_eval"; code=with_pid(file, code), session="s-1")
+            cleaned = file * "-cleaned"
+            s.call(i, "julia_eval"; code="atexit(() -> touch($(repr(cleaned)))); " * with_pid(file, code), session="s-1")
             pid = read_pid(file)
             @test is_running(pid)
             if contains(code, "child")
@@ -1448,7 +1482,11 @@ Sys.isunix() && @testset "cancel julia_eval" begin
             s.cancel(i)
             # There is no response to the cancelled call, and the Julia process is stopped
             @test timedwait(() -> !is_running(pid), 10.0; pollint=0.01) === :ok
-            contains(code, "child") && @test !is_running(child)
+            @test isfile(cleaned)
+            Sys.islinux() && @test timedwait(() -> !ispath("/proc/$(pid)"), 5.0) === :ok # Not a zombie
+            if contains(code, "child")
+                @test timedwait(() -> !is_running(child), 10.0) === :ok broken=!GROUP_KILL
+            end
             s.call("list", "julia_list_sessions")
             r = s.next()
             @test r["id"] == "list"
@@ -1562,12 +1600,28 @@ Sys.isunix() && @testset "SIGTERM" begin
     file = joinpath(dir, "pid")
     with_server() do s
         s.call(0, "julia_create_session"; name="s")
-        s.call(1, "julia_eval"; session="s-1", code="write($(repr(file)), string(getpid(), '\\n')); while true end")
+        s.call(1, "julia_eval"; session="s-1", code="atexit(() -> touch($(repr(file * "-cleaned")))); write($(repr(file)), string(getpid(), '\\n')); while true end")
         pid = read_pid(file)
         kill(s.process)
         @test timedwait(() -> process_exited(s.process), 10.0) === :ok
         @test timedwait(() -> !is_running(pid), 5.0) === :ok
+        @test isfile(file * "-cleaned")
     end
+
+    # Workers that were started without a server are also stopped
+    file = joinpath(dir, "direct-pid")
+    code = "atexit(() -> touch($(repr(file * "-cleaned")))); write($(repr(file)), string(getpid(), '\\n')); while true end"
+    script = """
+        using SandboxMCPRepl: JuliaSession, reset_session!, eval_session!
+        x = reset_session!(JuliaSession())
+        eval_session!(x, $(repr(code)), time_ns()+600*10^9, 2000)
+        """
+    process = run(pipeline(`$(Base.julia_cmd()) --project=$(pkgdir(SandboxMCPRepl)) --startup-file=no -e $(script)`; stderr=devnull); wait=false)
+    pid = read_pid(file)
+    kill(process)
+    @test timedwait(() -> process_exited(process), 10.0) === :ok
+    @test timedwait(() -> !is_running(pid), 5.0) === :ok
+    @test isfile(file * "-cleaned")
 end
 
 end # testset SandboxMCPRepl

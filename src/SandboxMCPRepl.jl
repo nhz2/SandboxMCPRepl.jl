@@ -336,6 +336,9 @@ function create_mcp_server()
     )
 end
 
+# Not in `main`, because workers can also be started without it, for example by the tests.
+__init__() = atexit(stop_all_workers)
+
 function @main(args::Vector{String})
     try
         config = parse_args(args)
@@ -354,7 +357,6 @@ function @main(args::Vector{String})
         exit(1)
     end
     server = create_mcp_server()
-    atexit(kill_all_workers)
     try
         MCP.serve_stdio(server)
     finally

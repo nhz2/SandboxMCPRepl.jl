@@ -52,8 +52,6 @@ function repl_worker_script(; sentinel::Vector{UInt8}, error_sentinel::Vector{UI
     $(startup)
     using InteractiveUtils
     using REPL
-    # The code may redirect stdout or stderr, but the sentinels must still reach the server.
-    let original_stdout = stdout, original_stderr = stderr
     while true
         ## READ ##
         local n_to_read = ltoh(read(stdin, Int64))
@@ -87,14 +85,11 @@ function repl_worker_script(; sentinel::Vector{UInt8}, error_sentinel::Vector{UI
                 println(stdout, "\\nERROR PRINTING ERROR")
             end
         end
+        write(stdout, threw ? $(error_sentinel) : $(sentinel))
+        write(stderr, $(sentinel))
         flush(stdout)
         flush(stderr)
-        write(original_stdout, threw ? $(error_sentinel) : $(sentinel))
-        flush(original_stdout)
-        write(original_stderr, $(sentinel))
-        flush(original_stderr)
         ## LOOP ##
-    end
     end
     """
 end
@@ -114,7 +109,6 @@ mutable struct JuliaSession
     worker_err::Pipe
     event_channel::Channel{Pair{Symbol, Vector{UInt8}}}
     worker::Union{Base.Process, Nothing} # output of `run` or `nothing`
-    worker_pid::Union{Cint, Nothing}
     temp_dir_to_cleanup::Union{String, Nothing}
 end
 
@@ -129,15 +123,19 @@ function JuliaSession(;
     sentinel = [codeunits("\n__JULIA-MCP-SENTINEL__"); random_letters; UInt8('\n');]
     error_sentinel = [codeunits("\n__JULIA-MCP-ERROR-SENTINEL__"); random_letters; UInt8('\n');]
     worker_env = let
-        d = copy(ENV)
+        d = merge(
+            copy(ENV),
+            Dict(
+                "LINES" => "$(display_lines)",
+                "COLUMNS" => "300",
+            ),
+            worker_env,
+        )
         # Remove JULIA_LOAD_PATH so the worker uses the default (@, @v#.#, @stdlib).
         # The MCP server launcher may set this to restrict loads to its own project,
         # but the worker needs access to stdlibs and its own project environment.
-        # It can still be set explicitly with `worker_env`.
         delete!(d, "JULIA_LOAD_PATH")
-        d["LINES"] = "$(display_lines)"
-        d["COLUMNS"] = "300"
-        merge!(d, worker_env)
+        d
     end
     JuliaSession(
         copy(julia_cmd),
@@ -155,41 +153,107 @@ function JuliaSession(;
         Channel{Pair{Symbol, Vector{UInt8}}}(6),
         nothing,
         nothing,
-        nothing,
     )
 end
 
-# The workers that are running, so that they can be killed if the server exits early.
-const WORKER_PIDS = Set{Cint}()
-const WORKER_PIDS_LOCK = ReentrantLock()
+# The workers that haven't been cleaned up yet, so that they can be killed if the server exits
+# early. The values are from `open_pidfd`, and are only used while holding the lock, so that
+# they can't be closed and reused at the same time.
+const WORKERS = Dict{Base.Process, Cint}()
+const WORKERS_LOCK = ReentrantLock()
+
+# From the Linux headers. The syscall numbers are the same on all architectures Julia supports.
+const SYS_PIDFD_SEND_SIGNAL = Clong(424)
+const SYS_PIDFD_OPEN = Clong(434)
+const PIDFD_SIGNAL_PROCESS_GROUP = Cuint(4)
+
+# Returns 0, or the error number
+function signal_pidfd_group(pidfd::Cint, signum::Integer)::Cint
+    r = @ccall syscall(SYS_PIDFD_SEND_SIGNAL::Clong; pidfd::Cint, signum::Cint, C_NULL::Ptr{Cvoid}, PIDFD_SIGNAL_PROCESS_GROUP::Cuint)::Clong
+    r == -1 ? Cint(Libc.errno()) : Cint(0)
+end
+
+close_pidfd(pidfd::Cint) = (@ccall close(pidfd::Cint)::Cint; nothing)
 
 """
-Kill a worker and the programs it started right away. Programs that moved themselves to
-another process group are missed, and so are all of the worker's programs on Windows.
+    open_pidfd(worker::Base.Process)::Cint
+
+Return a pidfd that can be used to signal the worker's process group, or -1 if the worker has
+exited or the system doesn't support this. It needs Linux 6.9 or later.
+
+A pid or process group id can be reused by an unrelated process as soon as the old one is gone.
+A pidfd always refers to the original process, even after the process has exited.
 """
-function kill_worker_group(pid::Cint)
-    # Each worker leads its own process group, and a negative pid means the whole group.
-    ccall(:uv_kill, Cint, (Cint, Cint), Sys.iswindows() ? pid : -pid, Base.SIGKILL)
-    nothing
+function open_pidfd(worker::Base.Process)::Cint
+    Sys.islinux() || return Cint(-1)
+    # The pid can't be freed while we hold this lock, because libuv needs it to reap the worker.
+    Base.iolock_begin()
+    pidfd = try
+        process_running(worker) || return Cint(-1)
+        Cint(@ccall syscall(SYS_PIDFD_OPEN::Clong; getpid(worker)::Cint, 0::Cuint)::Clong)
+    finally
+        Base.iolock_end()
+    end
+    pidfd == -1 && return pidfd
+    # Signal 0 only checks if the signal could be sent.
+    if signal_pidfd_group(pidfd, 0) == Libc.EINVAL
+        close_pidfd(pidfd)
+        return Cint(-1)
+    end
+    pidfd
 end
 
 """
-Ask a worker to exit. The callers must check that it does, and use `kill_worker_group` if not.
+    signal_worker(worker::Base.Process, signum::Integer)
 
-Windows denies access to a process that is already exiting, so that error is ignored.
+Send a signal to a worker and the programs it started. The programs also get the signal if the
+worker has already exited.
+
+Programs that moved themselves to another process group are missed. If `open_pidfd` isn't
+supported, only the worker gets the signal.
+
+Never use a pid for this, because that could hit an unrelated process. `kill(::Base.Process)`
+is safe because it holds the lock that libuv needs to reap the worker.
 """
-function terminate_worker(worker::Base.Process)
+function signal_worker(worker::Base.Process, signum::Integer)
+    @lock WORKERS_LOCK begin
+        pidfd = get(WORKERS, worker, Cint(-1))
+        pidfd != -1 && signal_pidfd_group(pidfd, signum) == 0 && return
+    end
     try
-        kill(worker)
+        kill(worker, signum)
     catch e
+        # Windows denies access to a process that is already exiting.
         (e isa Base.IOError && e.code == Base.UV_EACCES) || rethrow()
     end
     nothing
 end
 
-# Runs when the server exits, for example because of a SIGTERM.
-function kill_all_workers()
-    @lock WORKER_PIDS_LOCK foreach(kill_worker_group, WORKER_PIDS)
+"""
+    is_stopped(worker::Base.Process)::Bool
+
+Return `true` if the worker has exited, and so have the programs that `signal_worker` can reach.
+"""
+function is_stopped(worker::Base.Process)::Bool
+    process_exited(worker) || return false
+    @lock WORKERS_LOCK begin
+        pidfd = get(WORKERS, worker, Cint(-1))
+        pidfd == -1 || signal_pidfd_group(pidfd, 0) == Libc.ESRCH
+    end
+end
+
+# Runs when the process exits, for example because of a SIGTERM.
+function stop_all_workers()
+    workers = @lock WORKERS_LOCK collect(keys(WORKERS))
+    foreach(worker -> signal_worker(worker, Base.SIGTERM), workers)
+    deadline = time_ns() + 2*UInt64(10)^9
+    while !all(is_stopped, workers) && time_ns() < deadline
+        # Other tasks may not be able to run anymore, so don't use `sleep`.
+        Base.process_events()
+        Libc.systemsleep(0.01)
+    end
+    # Other threads could have started more workers in the meantime.
+    @lock WORKERS_LOCK foreach(worker -> signal_worker(worker, Base.SIGKILL), keys(WORKERS))
 end
 
 """
@@ -209,17 +273,16 @@ end
 function stop_worker!(x::JuliaSession)
     worker = x.worker
     isnothing(worker) && return
-    if !process_exited(worker)
-        terminate_worker(worker) # This gives the worker a chance to clean up
-        timedwait(() -> process_exited(worker), 2.0; pollint=0.01)
+    signal_worker(worker, Base.SIGTERM) # This gives the programs a chance to clean up
+    if timedwait(() -> is_stopped(worker), 2.0; pollint=0.01) !== :ok
+        signal_worker(worker, Base.SIGKILL)
     end
-    pid = x.worker_pid
-    if !isnothing(pid)
-        kill_worker_group(pid)
-        if timedwait(() -> process_exited(worker), 5.0; pollint=0.01) !== :ok
-            @warn "A worker is still running after it was killed" pid
-        end
-        @lock WORKER_PIDS_LOCK delete!(WORKER_PIDS, pid)
+    if timedwait(() -> process_exited(worker), 5.0; pollint=0.01) !== :ok
+        @warn "A worker is still running after it was killed"
+    end
+    @lock WORKERS_LOCK begin
+        pidfd = pop!(WORKERS, worker, Cint(-1))
+        pidfd == -1 || close_pidfd(pidfd)
     end
 end
 
@@ -229,7 +292,6 @@ function clean_up_session!(x::JuliaSession)
     # can read it anymore.
     warn_on_error(() -> stop_worker!(x), "stop a worker")
     x.worker = nothing
-    x.worker_pid = nothing
     worker_in = x.worker_in
     closing = Threads.@spawn warn_on_error(() -> close(worker_in), "close a worker's stdin")
     if timedwait(() -> istaskdone(closing), 2.0; pollint=0.001) !== :ok
@@ -271,17 +333,15 @@ function reset_session!(x::JuliaSession)::JuliaSession
         # The worker has the same working directory as the server.
         julia = setenv(Cmd([x.julia_cmd; "--project=$(project)"; "-e"; script]), x.worker_env)
         cmd = pipeline(
-            # `detach` puts the worker in its own process group. See `kill_worker_group`.
-            Sys.iswindows() ? julia : detach(julia);
+            # `detach` puts the worker in its own process group. See `signal_worker`.
+            Sys.islinux() ? detach(julia) : julia;
             stdin = x.worker_in,
             stdout = x.worker_out,
             stderr = x.worker_err,
         )
         worker = run(cmd; wait=false)
         x.worker = worker
-        worker_pid = getpid(worker)
-        x.worker_pid = worker_pid
-        @lock WORKER_PIDS_LOCK push!(WORKER_PIDS, worker_pid)
+        @lock WORKERS_LOCK WORKERS[worker] = open_pidfd(worker)
         # Close our copies of the worker's ends of the pipes. Otherwise, writing to a worker
         # that has died would wait forever instead of failing.
         close(x.worker_in.out)
@@ -453,7 +513,10 @@ end
     eval_session!(should_stop, x::JuliaSession, code::String, deadline::UInt64, out_limit::Int64)::EvalResults
 
 Run `code` in the session's worker. If the code runs past the `deadline`, or `should_stop()`
-becomes true, the worker is killed and the session is cleaned up.
+becomes true, the worker is stopped and the session is cleaned up.
+
+To stop a worker, it and the programs it started get a SIGTERM, so that they can clean up. The
+ones that are still running after 5 seconds get a SIGKILL.
 """
 function eval_session!(should_stop, x::JuliaSession, code::String, deadline::UInt64, out_limit::Int64)::EvalResults
     @assert x.working
@@ -462,8 +525,6 @@ function eval_session!(should_stop, x::JuliaSession, code::String, deadline::UIn
     @assert !isnothing(in_writer)
     worker = x.worker
     @assert !isnothing(worker)
-    worker_pid = x.worker_pid
-    @assert !isnothing(worker_pid)
     @assert !in_writer.writing_flag[]
     time_left() = (deadline - time_ns())%Int64
     event_channel = x.event_channel
@@ -473,6 +534,9 @@ function eval_session!(should_stop, x::JuliaSession, code::String, deadline::UIn
         put!(in_writer.channel, collect(codeunits(code)))
     end
     timed_out = false
+    stopping = false
+    killed = false
+    kill_time = typemax(UInt64)
     out_eof = false
     err_eof = false
     function process_event(event)
@@ -495,18 +559,20 @@ function eval_session!(should_stop, x::JuliaSession, code::String, deadline::UIn
         nothing
     end
     while true
-        if should_stop()
-            kill_worker_group(worker_pid)
-        elseif time_left() ≤ 0 && !timed_out
-            timed_out = true
-            terminate_worker(worker) # Hopefully the worker prints a nice stack trace before it exits
-        elseif time_left() ≤ -5*Int64(10)^9
-            kill_worker_group(worker_pid)
+        if !stopping
+            timed_out = time_left() ≤ 0
+            if timed_out || should_stop() || process_exited(worker)
+                stopping = true
+                kill_time = time_ns() + 5*UInt64(10)^9
+                signal_worker(worker, Base.SIGTERM) # Hopefully the worker also prints a nice stack trace
+            end
+        elseif !killed && time_ns() ≥ kill_time
+            killed = true
+            signal_worker(worker, Base.SIGKILL)
         end
-        if process_exited(worker)
-            # Programs started by the worker can keep its stdout and stderr open.
-            kill_worker_group(worker_pid)
-            # Drain stdout and stderr. Some programs can't be killed, so don't wait forever.
+        if stopping && process_exited(worker) && (killed || is_stopped(worker))
+            # Drain stdout and stderr. Programs that couldn't be stopped can keep them open, so
+            # don't wait forever.
             local drain_deadline = time_ns() + 2*UInt64(10)^9
             while (!out_eof || !err_eof) && time_ns() < drain_deadline
                 process_event(take_event!(event_channel))
@@ -517,7 +583,7 @@ function eval_session!(should_stop, x::JuliaSession, code::String, deadline::UIn
             return EvalResults(finish!(out), finish!(err), timed_out, true, exitcode, false)
         end
         process_event(take_event!(event_channel))
-        if !in_writer.writing_flag[] && !timed_out && out.found != 0 && err.found != 0
+        if !in_writer.writing_flag[] && !stopping && out.found != 0 && err.found != 0
             return EvalResults(finish!(out), finish!(err), false, false, 0, out.found == 2)
         end
     end
