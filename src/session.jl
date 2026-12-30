@@ -205,20 +205,13 @@ end
 """
     signal_worker(worker::Base.Process, signum::Integer)
 
-Send a signal to a worker and the programs it started. The programs also get the signal if the
-worker has already exited.
-
-Programs that moved themselves to another process group are missed. If `open_pidfd` isn't
-supported, only the worker gets the signal.
+Send a signal to a worker, but not to the programs it started. Does nothing if the worker has
+exited.
 
 Never use a pid for this, because that could hit an unrelated process. `kill(::Base.Process)`
 is safe because it holds the lock that libuv needs to reap the worker.
 """
 function signal_worker(worker::Base.Process, signum::Integer)
-    @lock WORKERS_LOCK begin
-        pidfd = get(WORKERS, worker, Cint(-1))
-        pidfd != -1 && signal_pidfd_group(pidfd, signum) == 0 && return
-    end
     try
         kill(worker, signum)
     catch e
@@ -229,9 +222,29 @@ function signal_worker(worker::Base.Process, signum::Integer)
 end
 
 """
+    signal_worker_group(worker::Base.Process, signum::Integer)
+
+Send a signal to a worker and the programs it started. The programs also get the signal if the
+worker has already exited.
+
+Programs that moved themselves to another process group are missed. If `open_pidfd` isn't
+supported, only the worker gets the signal.
+
+To let a worker clean up, use `signal_worker` and wait for it to exit first. Julia often aborts
+without running its `atexit` hooks if a program it is waiting for dies during a SIGTERM.
+"""
+function signal_worker_group(worker::Base.Process, signum::Integer)
+    @lock WORKERS_LOCK begin
+        pidfd = get(WORKERS, worker, Cint(-1))
+        pidfd != -1 && signal_pidfd_group(pidfd, signum) == 0 && return
+    end
+    signal_worker(worker, signum)
+end
+
+"""
     is_stopped(worker::Base.Process)::Bool
 
-Return `true` if the worker has exited, and so have the programs that `signal_worker` can reach.
+Return `true` if the worker has exited, and so have the programs that `signal_worker_group` can reach.
 """
 function is_stopped(worker::Base.Process)::Bool
     process_exited(worker) || return false
@@ -242,17 +255,11 @@ function is_stopped(worker::Base.Process)::Bool
 end
 
 # Runs when the process exits, for example because of a SIGTERM.
+# This only sends the signal. After a SIGTERM, Julia runs this inside of a signal handler, so
+# anything that runs the event loop, like `sleep` or closing a pipe, can deadlock. Our ends of the
+# pipes are closed when the process is gone.
 function stop_all_workers()
-    workers = @lock WORKERS_LOCK collect(keys(WORKERS))
-    foreach(worker -> signal_worker(worker, Base.SIGTERM), workers)
-    deadline = time_ns() + 2*UInt64(10)^9
-    while !all(is_stopped, workers) && time_ns() < deadline
-        # Other tasks may not be able to run anymore, so don't use `sleep`.
-        Base.process_events()
-        Libc.systemsleep(0.01)
-    end
-    # Other threads could have started more workers in the meantime.
-    @lock WORKERS_LOCK foreach(worker -> signal_worker(worker, Base.SIGKILL), keys(WORKERS))
+    @lock WORKERS_LOCK foreach(worker -> signal_worker_group(worker, Base.SIGTERM), keys(WORKERS))
 end
 
 """
@@ -272,9 +279,12 @@ end
 function stop_worker!(x::JuliaSession)
     worker = x.worker
     isnothing(worker) && return
-    signal_worker(worker, Base.SIGTERM) # This gives the programs a chance to clean up
+    # This gives the worker, and then the programs it started, a chance to clean up
+    signal_worker(worker, Base.SIGTERM)
+    timedwait(() -> process_exited(worker), 2.0; pollint=0.01)
+    signal_worker_group(worker, Base.SIGTERM)
     if timedwait(() -> is_stopped(worker), 2.0; pollint=0.01) !== :ok
-        signal_worker(worker, Base.SIGKILL)
+        signal_worker_group(worker, Base.SIGKILL)
     end
     if timedwait(() -> process_exited(worker), 5.0; pollint=0.01) !== :ok
         @warn "A worker is still running after it was killed"
@@ -332,7 +342,7 @@ function reset_session!(x::JuliaSession)::JuliaSession
         # The worker has the same working directory as the server.
         julia = setenv(Cmd([x.julia_cmd; "--project=$(project)"; "-e"; script]), x.worker_env)
         cmd = pipeline(
-            # `detach` puts the worker in its own process group. See `signal_worker`.
+            # `detach` puts the worker in its own process group. See `signal_worker_group`.
             Sys.islinux() ? detach(julia) : julia;
             stdin = x.worker_in,
             stdout = x.worker_out,
@@ -514,8 +524,9 @@ end
 Run `code` in the session's worker. If the code runs past the `deadline`, or `should_stop()`
 becomes true, the worker is stopped and the session is cleaned up.
 
-To stop a worker, it and the programs it started get a SIGTERM, so that they can clean up. The
-ones that are still running after 5 seconds get a SIGKILL.
+To stop a worker, it gets a SIGTERM, so that it can clean up. When it has exited, the programs it
+started that are still running also get one. Everything that is still running 5 seconds after the
+first SIGTERM gets a SIGKILL.
 """
 function eval_session!(should_stop, x::JuliaSession, code::String, deadline::UInt64, out_limit::Int64)::EvalResults
     @assert x.working
@@ -534,6 +545,7 @@ function eval_session!(should_stop, x::JuliaSession, code::String, deadline::UIn
     end
     timed_out = false
     stopping = false
+    stopping_group = false
     killed = false
     kill_time = typemax(UInt64)
     out_eof = false
@@ -567,7 +579,10 @@ function eval_session!(should_stop, x::JuliaSession, code::String, deadline::UIn
             end
         elseif !killed && time_ns() ≥ kill_time
             killed = true
-            signal_worker(worker, Base.SIGKILL)
+            signal_worker_group(worker, Base.SIGKILL)
+        elseif !stopping_group && process_exited(worker)
+            stopping_group = true
+            signal_worker_group(worker, Base.SIGTERM)
         end
         if stopping && process_exited(worker) && (killed || is_stopped(worker))
             # Drain stdout and stderr. Programs that couldn't be stopped can keep them open, so

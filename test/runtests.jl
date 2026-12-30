@@ -412,7 +412,7 @@ end
             stop(x)
             @test timedwait(() -> !is_running(child), 5.0) === :ok broken=!GROUP_KILL
             # Killing it again does nothing
-            SandboxMCPRepl.signal_worker(worker, Base.SIGKILL)
+            SandboxMCPRepl.signal_worker_group(worker, Base.SIGKILL)
             @test worker.exitcode == 3
             @test worker.termsignal == 0
         end
@@ -424,7 +424,7 @@ end
         @test (pidfd != -1) == GROUP_KILL
         pidfd == -1 || SandboxMCPRepl.close_pidfd(pidfd)
         SandboxMCPRepl.WORKERS[worker] = -1
-        SandboxMCPRepl.signal_worker(worker, Base.SIGKILL)
+        SandboxMCPRepl.signal_worker_group(worker, Base.SIGKILL)
         @test timedwait(() -> process_exited(worker), 5.0) === :ok
         @test worker.termsignal == Base.SIGKILL
         clean_up_session!(x)
@@ -1414,6 +1414,8 @@ end
 # Wait for the code of an eval to write its pid to a file
 function read_pid(file)
     timedwait(() -> isfile(file) && endswith(read(file, String), "\n"), 60.0; pollint=0.01)
+    # Let Julia compile the rest of the code. It can't run `atexit` hooks if a SIGTERM interrupts that.
+    sleep(0.3)
     parse(Int, read(file, String))
 end
 
