@@ -186,21 +186,20 @@ A pidfd always refers to the original process, even after the process has exited
 """
 function open_pidfd(worker::Base.Process)::Cint
     Sys.islinux() || return Cint(-1)
-    # The pid can't be freed while we hold this lock, because libuv needs it to reap the worker.
-    Base.iolock_begin()
-    pidfd = try
-        process_running(worker) || return Cint(-1)
-        Cint(@ccall syscall(SYS_PIDFD_OPEN::Clong; getpid(worker)::Cint, 0::Cuint)::Clong)
-    finally
-        Base.iolock_end()
+    pidfd = Cint(-1)
+    try
+        pid = getpid(worker)
+        pidfd = Cint(@ccall syscall(SYS_PIDFD_OPEN::Clong; pid::Cint, 0::Cuint)::Clong)
+        # This throws if the worker has exited. Otherwise the pid was never freed, so the
+        # pidfd is for the right process.
+        getpid(worker)
+        # Signal 0 only checks if the signal could be sent.
+        signal_pidfd_group(pidfd, 0) == 0 && return pidfd
+    catch e
+        e isa Base.IOError || rethrow()
     end
-    pidfd == -1 && return pidfd
-    # Signal 0 only checks if the signal could be sent.
-    if signal_pidfd_group(pidfd, 0) == Libc.EINVAL
-        close_pidfd(pidfd)
-        return Cint(-1)
-    end
-    pidfd
+    pidfd == -1 || close_pidfd(pidfd)
+    Cint(-1)
 end
 
 """

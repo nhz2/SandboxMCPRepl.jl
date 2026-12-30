@@ -467,6 +467,26 @@ end
     clean_up_session!(x)
 end
 
+Sys.islinux() && @testset "open_pidfd" begin
+    open_pidfd, close_pidfd = SandboxMCPRepl.open_pidfd, SandboxMCPRepl.close_pidfd
+    n_open() = length(readdir("/proc/self/fd"))
+    worker = run(detach(`sleep 30`); wait=false)
+    pidfd = open_pidfd(worker)
+    @test (pidfd != -1) == GROUP_KILL
+    pidfd == -1 || close_pidfd(pidfd)
+    before = n_open()
+    # The process has exited
+    kill(worker)
+    wait(worker)
+    @test open_pidfd(worker) == -1
+    # The group can't be signalled, here because the process doesn't lead one
+    worker = run(`sleep 30`; wait=false)
+    @test open_pidfd(worker) == -1
+    kill(worker)
+    wait(worker)
+    @test n_open() == before # Nothing leaked
+end
+
 @testset "parse_args" begin
     # Empty args
     c = parse_args(String[])
