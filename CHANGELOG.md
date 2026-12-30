@@ -11,7 +11,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - Sessions can set the number of threads and environment variables.
 - Added the `julia_close_session` tool.
 - Tool calls now run at the same time, so a long `julia_eval` no longer blocks other subagents.
-- `julia_restart` can now stop a session that is running code.
+- Evals and restarts in the same session run in the order they were sent. To interrupt running code, cancel the eval or close the session.
 - The server now tells agents to save scratch files in `agent-depot`, because the sandbox can't see their usual scratch directories.
 - `JULIA_LOAD_PATH` can now be set for worker sessions with `--env`. Previously it was ignored.
 - Replaced the ModelContextProtocol.jl dependency with a small built-in MCP server.

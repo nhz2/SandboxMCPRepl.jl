@@ -597,7 +597,8 @@ end
 # The first eval in a session with an env_path has this note if Revise isn't installed.
 without_revise_note(text) = replace(text, "\n--- STDERR ---\nRevise unavailable\n" => "")
 handler_eval(code; kwargs...) = without_revise_note(handler_result(code; kwargs...).text)
-restart(name) = finished(julia_restart_handler(Dict{String,Any}("session" => full_name(name)), MCP.Call(1)))
+start_restart(name, call=MCP.Call(1)) = julia_restart_handler(Dict{String,Any}("session" => full_name(name)), call)
+restart(name) = finished(start_restart(name))
 close_session(name) = finished(julia_close_session_handler(Dict{String,Any}("session" => full_name(name)), MCP.Call(1)))
 list_sessions() = julia_list_sessions_handler(Dict{String,Any}(), MCP.Call(1)).text
 is_error_containing(result, str) = result.is_error && contains(result.text, str)
@@ -935,44 +936,79 @@ end
         @test [fetch(r).text for r in waiting] == string.(12:10:102)
         @test handler_eval("order == 1:10"; session="a") == "true"
 
-        # Restart and close stop running and waiting calls
-        for (i, stop) in enumerate((restart, close_session))
-            r1 = start_blocked("a", joinpath(dir, "stop$(i)"), joinpath(dir, "never"))
-            ran = joinpath(dir, "ran$(i)")
-            r2 = start_eval("touch($(repr(ran)))"; session="a")
-            seconds = @elapsed @test !stop("a").is_error
-            @test seconds < 10
-            @test is_error_containing(fetch(r1), "restarted or closed by another tool call")
-            @test is_error_containing(fetch(r2), "The code was not run")
-            @test !isfile(ran)
-            stop === restart && @test handler_eval("@isdefined z"; session="a") == "false"
-        end
+        # Both earlier evals finish in the old process. Later evals get a fresh
+        # process, and the same task owns the session throughout.
+        task = SESSIONS[full_name("a")].task
+        release = joinpath(dir, "release")
+        first_eval = start_blocked("a", joinpath(dir, "before"), release, "z += 1")
+        second_eval = start_eval("z += 1"; session="a")
+        reset = start_restart("a")
+        again = start_restart("a")
+        after = start_eval("@isdefined z"; session="a")
+        @test handler_eval("1+1"; session="b") == "2"
+        @test !isready(reset)
+        @test !isready(again)
+        @test !isready(after)
+        touch(release)
+        @test fetch(first_eval).text == "103"
+        @test fetch(second_eval).text == "104"
+        @test !fetch(reset).is_error
+        @test !fetch(again).is_error
+        @test fetch(after).text == "false"
+        @test SESSIONS[full_name("a")].task === task
+
+        # Cancelling a queued restart leaves the worker's state intact.
+        release = joinpath(dir, "release-cancel")
+        r1 = start_blocked("a", joinpath(dir, "cancel"), release, "z = 42")
+        call = MCP.Call(2)
+        cancelled = start_restart("a", call)
+        @test MCP.cancel!(call)
+        touch(release)
+        @test fetch(r1).text == "42"
+        @test is_error_containing(fetch(cancelled), "cancelled")
+        @test handler_eval("z"; session="a") == "42"
+
+        # Close interrupts the running eval and rejects both kinds of waiting jobs.
+        r1 = start_blocked("a", joinpath(dir, "stop"), joinpath(dir, "never"))
+        ran = joinpath(dir, "ran")
+        reset = start_restart("a")
+        r2 = start_eval("touch($(repr(ran)))"; session="a")
+        seconds = @elapsed @test !close_session("a").is_error
+        @test seconds < 10
+        @test is_error_containing(fetch(r1), "closed by another tool call")
+        @test is_error_containing(fetch(reset), "closed before the restart")
+        @test is_error_containing(fetch(r2), "The code was not run")
+        @test !isfile(ran)
         @test collect(keys(SESSIONS)) == [full_name("b")]
 
         # Eval, restart, and close in quick succession, without waiting for any results
         create_session("fast")
         n = 0 # The value of `n` in the session if nothing was stopped
-        checks, stopping = [], []
+        checks, restarts, closing = [], [], []
         for i in 1:60
             n += 1
             push!(checks, start_eval("n = (@isdefined(n) ? n : 0) + 1"; session="fast") => string(n))
             if i % 7 == 0
                 args = (Dict{String,Any}("session" => full_name("fast")), MCP.Call(1))
                 if i % 2 == 0
-                    push!(stopping, julia_restart_handler(args...))
+                    push!(restarts, julia_restart_handler(args...))
                 else
-                    push!(stopping, julia_close_session_handler(args...))
+                    push!(closing, julia_close_session_handler(args...))
                     @test !create_session("fast").is_error
                 end
                 n = 0
             end
             i % 5 == 0 && sleep(0.2)
         end
-        @test all(r -> !fetch(r).is_error, stopping)
+        @test all(r -> !fetch(r).is_error, closing)
+        @test all(restarts) do result
+            r = fetch(result)
+            !r.is_error || is_error_containing(r, "closed before the restart")
+        end
         # Every eval either ran in order in the right process, or was stopped
         @test all(checks) do (result, expected)
             r = fetch(result)
-            r.text == expected || is_error_containing(r, "restarted or closed")
+            r.text == expected || is_error_containing(r, "closed by another tool call")
         end
         @test fetch(last(checks)[1]).text == "4"
         close_all_sessions()

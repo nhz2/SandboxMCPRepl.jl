@@ -17,11 +17,11 @@ Requires Julia ≥1.12 and bubblewrap (`bwrap`) for a sandbox.
   - `threads` is the value of Julia's `--threads` option, for example `"4"` or `"auto"`.
   - `env_vars` is an object of environment variables to set in the session.
 - **julia_eval(code, session, timeout?)** — execute Julia code in a session. `timeout` defaults to 600s. If a call times out or is cancelled, the Julia process is stopped and its state is lost. `code` can be at most 8 MiB.
-- **julia_restart(session)** — stop the Julia process of a session, even if it is running code. A fresh process with the same options is started on the next `julia_eval` call.
-- **julia_close_session(session)** — stop a session and remove its name.
+- **julia_restart(session)** — wait for earlier evals to finish, then stop the Julia process. The next eval starts a fresh process with the same options. To interrupt running code, cancel the eval or close the session.
+- **julia_close_session(session)** — stop running code, reject queued evals and restarts, and remove the session name.
 - **julia_list_sessions** — list sessions with their status and options.
 
-All agents using the same server, including subagents, share the sessions by name. In Claude Code, subagents use the same server as the main agent. In Codex, each subagent starts its own server, so they can't see each other's sessions. Different sessions run at the same time. Calls to the same session run one at a time, in the order they were sent. There is no limit on the number of sessions, and each one keeps a Julia process running until it is closed.
+All agents using the same server, including subagents, share the sessions by name. In Claude Code, subagents use the same server as the main agent. In Codex, each subagent starts its own server, so they can't see each other's sessions. Different sessions run at the same time. Evals and restarts in the same session run one at a time, in the order they were sent. There is no limit on the number of sessions.
 
 ## Installation
 

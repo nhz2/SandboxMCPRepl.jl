@@ -15,33 +15,32 @@ mutable struct EvalJob
     EvalJob(code, timeout, call) = new(code, timeout, call, Channel{MCP.ToolResult}(1), :waiting)
 end
 
-"""
-A task that owns a Julia process and runs the evals it gets from `jobs`, one at a time.
-
-`jobs` is bound to the task. Closing it stops the task, even if it is running code. Jobs
-that are still waiting then end with an error.
-"""
-mutable struct Runner
-    const jobs::Channel{EvalJob}
-    task::Task
-    @atomic status::Symbol # :not_started, :idle or :busy
-    Runner() = new(Channel{EvalJob}(Inf), Task(Returns(nothing)), :not_started)
+struct RestartJob
+    call::MCP.Call
+    result::Channel{MCP.ToolResult}
+    RestartJob(call) = new(call, Channel{MCP.ToolResult}(1))
 end
 
+const SessionJob = Union{EvalJob, RestartJob}
+
 """
-A session made by `julia_create_session`.
+A session made by `julia_create_session`. One task owns the worker and processes
+evals and restarts in order. Only closing the session interrupts the queue.
 """
-Base.@kwdef mutable struct NamedSession
+mutable struct NamedSession
     const name::String
-    const env_path::String = "" # absolute path, or empty for a temporary environment
-    const threads::String = "" # empty for the default
-    const env_vars::Dict{String, String} = Dict{String, String}()
-    const log_path::String = "" # empty if the session isn't logged
-    runner::Union{Runner, Nothing} = nothing # `nothing` until the first eval
+    const env_path::String # absolute path, or empty for a temporary environment
+    const threads::String # empty for the default
+    const env_vars::Dict{String, String}
+    const log_path::String # empty if the session isn't logged
+    const jobs::Channel{SessionJob}
+    task::Union{Task, Nothing}
+    @atomic status::Symbol # :not_started, :idle or :busy
+    NamedSession(; name, env_path="", threads="", env_vars=Dict{String, String}(), log_path="") =
+        new(name, env_path, threads, env_vars, log_path, Channel{SessionJob}(Inf), nothing, :not_started)
 end
 
-# This and the `runner` of each session are only used by the tool handlers, which the server
-# calls one at a time. So they don't need a lock, but the tasks of the runners can't use them.
+# Only the tool handlers use SESSIONS and the task field. The server calls them one at a time.
 const SESSIONS = Dict{String, NamedSession}()
 const SESSION_COUNT = Ref(0) # how many sessions were created, including closed ones
 
@@ -54,22 +53,21 @@ function describe(s::NamedSession)::String
 end
 
 function status(s::NamedSession)::String
-    runner = s.runner
-    isnothing(runner) && return "not started"
-    isready(runner.jobs) && return "busy"
-    replace(string(@atomic runner.status), '_' => ' ')
+    isready(s.jobs) && return "busy"
+    replace(string(@atomic s.status), '_' => ' ')
 end
 
-"""
-    start_eval!(s::NamedSession, code::String, timeout, call::MCP.Call)::Channel{MCP.ToolResult}
-
-Give `code` to the runner of the session. The result will be put in the returned channel.
-"""
-function start_eval!(s::NamedSession, code::String, timeout, call::MCP.Call)::Channel{MCP.ToolResult}
-    runner = s.runner
-    if isnothing(runner)
-        runner = s.runner = start_runner(s)
+function enqueue!(s::NamedSession, job::SessionJob)::Channel{MCP.ToolResult}
+    if isnothing(s.task)
+        task = Threads.@spawn run_jobs!(s)
+        bind(s.jobs, task)
+        s.task = task
     end
+    put!(s.jobs, job)
+    job.result
+end
+
+function start_eval!(s::NamedSession, code::String, timeout, call::MCP.Call)::Channel{MCP.ToolResult}
     job = EvalJob(code, timeout, call)
     # Waiting doesn't use up the time limit of the code, because running out of that kills
     # the Julia process, and the evals before this one aren't this call's fault.
@@ -78,19 +76,10 @@ function start_eval!(s::NamedSession, code::String, timeout, call::MCP.Call)::Ch
             put!(job.result, tool_error("session $(repr(s.name)) is still busy with other calls after waiting $(timeout) seconds. The code was not run. Use a different session to work in parallel."))
         end
     end
-    put!(runner.jobs, job)
-    job.result
+    enqueue!(s, job)
 end
 
-function start_runner(s::NamedSession)::Runner
-    runner = Runner()
-    runner.task = Threads.@spawn run_jobs!(runner, s)
-    bind(runner.jobs, runner.task)
-    runner
-end
-
-# The task of a runner
-function run_jobs!(runner::Runner, s::NamedSession)
+function run_jobs!(s::NamedSession)
     worker = JuliaSession(;
         use_revise = !isempty(s.env_path),
         project_path = isempty(s.env_path) ? nothing : s.env_path,
@@ -99,39 +88,48 @@ function run_jobs!(runner::Runner, s::NamedSession)
         julia_cmd = isempty(s.threads) ? JULIA_CMD : [JULIA_CMD; "--threads=$(s.threads)"],
     )
     # If `jobs` is closed, this still goes through the jobs that are left.
-    for job in runner.jobs
-        (@atomicreplace job.state :waiting => :running).success || continue
-        close(job.give_up)
-        @atomic runner.status = :busy
+    for job in s.jobs
+        if job isa EvalJob
+            (@atomicreplace job.state :waiting => :running).success || continue
+            close(job.give_up)
+        end
+        @atomic s.status = :busy
         result = try
-            run_job!(runner, s, worker, job)
+            run_job!(s, worker, job)
         catch e
             # Something is broken on our side, so don't trust the worker anymore.
             clean_up_session!(worker)
             CapturedException(e, catch_backtrace())
         end
-        @atomic runner.status = worker.working ? :idle : :not_started
+        @atomic s.status = worker.working ? :idle : :not_started
         result isa MCP.ToolResult ? put!(job.result, result) : close(job.result, result)
     end
     clean_up_session!(worker)
 end
 
-function run_job!(runner::Runner, s::NamedSession, worker::JuliaSession, job::EvalJob)::MCP.ToolResult
+function run_job!(s::NamedSession, worker::JuliaSession, job::RestartJob)::MCP.ToolResult
+    isopen(s.jobs) || return tool_error("session $(repr(s.name)) was closed before the restart.")
+    MCP.finish!(job.call) || return tool_error("cancelled before it started")
+    worker.working && clean_up_session!(worker)
+    MCP.ToolResult("Session restarted. A fresh Julia process will start on the next julia_eval call.", false)
+end
+
+function run_job!(s::NamedSession, worker::JuliaSession, job::EvalJob)::MCP.ToolResult
     MCP.is_cancelled(job.call) && return tool_error("cancelled before it started")
-    isopen(runner.jobs) || return tool_error("session $(repr(s.name)) was restarted or closed by another tool call. The code was not run.")
+    isopen(s.jobs) || return tool_error("session $(repr(s.name)) was closed by another tool call. The code was not run.")
     deadline = time_ns() + round(UInt64, job.timeout*1E9)
     if !worker.working
         reset_session!(worker)
         write_log(s, "# Julia started time=$(Dates.format(Dates.now(), "yyyy-mm-ddTHH:MM:SS")) command=$(Cmd(worker.julia_cmd))\n")
     end
     results = eval_session!(worker, job.code, deadline, OUT_LIMIT[]) do
-        MCP.is_cancelled(job.call) || !isopen(runner.jobs)
+        MCP.is_cancelled(job.call) || !isopen(s.jobs)
     end
     text = nice_string(results)
     log = log_string(results)
-    if results.worker_died && !isopen(runner.jobs)
-        text *= "\nThe session was restarted or closed by another tool call.\n"
-        log *= "[STATUS] Restarted or closed\n"
+    if results.worker_died && !isopen(s.jobs)
+        text *= "\nThe session was closed by another tool call.\n"
+        log *= "[STATUS] Closed\n"
     end
     if !MCP.finish!(job.call)
         # Assume that the worker is in a bad state. The code may have finished just before
@@ -146,15 +144,13 @@ end
 """
     stop!(s::NamedSession)::Task
 
-Stop the session's runner, even if it is running code. New evals get a new runner. Returns a
-task that is done when the runner has stopped.
+Interrupt the active eval and reject queued jobs. The task finishes after worker cleanup.
 """
 function stop!(s::NamedSession)::Task
-    runner = s.runner
-    isnothing(runner) && return Threads.@spawn nothing
-    s.runner = nothing
-    close(runner.jobs)
-    runner.task
+    close(s.jobs)
+    task = s.task
+    isnothing(task) && return Threads.@spawn nothing
+    task
 end
 
 function close_all_sessions()

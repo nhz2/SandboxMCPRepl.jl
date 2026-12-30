@@ -176,14 +176,10 @@ function julia_eval_handler(params, call::MCP.Call)::Union{MCP.ToolResult, Chann
     start_eval!(SESSIONS[name], code, timeout, call)
 end
 
-function julia_restart_handler(params, call::MCP.Call)::Union{MCP.ToolResult, Task}
+function julia_restart_handler(params, call::MCP.Call)::Union{MCP.ToolResult, Channel{MCP.ToolResult}}
     name::String = params["session"]
     haskey(SESSIONS, name) || return unknown_session(name)
-    stopping = stop!(SESSIONS[name])
-    Threads.@spawn begin
-        wait(stopping)
-        MCP.ToolResult("Session restarted. A fresh Julia process will start on the next julia_eval call.", false)
-    end
+    enqueue!(SESSIONS[name], RestartJob(call))
 end
 
 function julia_close_session_handler(params, call::MCP.Call)::Union{MCP.ToolResult, Task}
@@ -229,7 +225,7 @@ function create_mcp_server()
                 Julia runs in a sandbox with its own /tmp, so it can't see files in your scratch directory. Save scratch files that Julia reads or writes in the `agent-depot` directory of the workspace instead.
 
                 Sessions are shared by all agents using this server, so any agent can use a session if it knows the name.
-                Calls to the same session run one at a time. To work in parallel, each agent should create its own session, with a specific name like "fix-parser-tests".
+                Evals and restarts in the same session run in the order they were sent. To work in parallel, each agent should create its own session, with a specific name like "fix-parser-tests".
                 Don't change the packages of the same environment from two sessions at the same time, because one of the changes can be lost.
                 Close sessions that are no longer needed with julia_close_session.
                 """,
@@ -294,7 +290,8 @@ function create_mcp_server()
             MCP.Tool(
                 name = "julia_restart",
                 description = """
-                Restart a Julia session, clearing session state but keeping its options. Also stops code that is still running in the session.
+                Restart a Julia session after all earlier evals have finished. The next eval starts a fresh process with the same options.
+                To interrupt running code, cancel the eval or close the session.
 
                 IMPORTANT: Restarting is slow and loses all session state. Very rarely needed.
                 Revise.jl is loaded automatically in sessions with an env_path, so code changes to loaded packages are picked up without restarting.
@@ -314,7 +311,7 @@ function create_mcp_server()
             MCP.Tool(
                 name = "julia_close_session",
                 description = """
-                Close a Julia session and remove its name. Also stops code that is still running in the session.
+                Close a Julia session and remove its name. Stops running code and rejects queued evals and restarts.
                 Only close sessions you created, because other agents may be using the others.
                 """,
                 parameters = [
