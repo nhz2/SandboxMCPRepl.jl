@@ -47,7 +47,7 @@ const REVISE_STARTUP = """
     end
     """
 
-function repl_worker_script(; sentinel::Vector{UInt8}, startup::String)::String
+function repl_worker_script(; sentinel::Vector{UInt8}, error_sentinel::Vector{UInt8}, startup::String)::String
     """
     $(startup)
     using InteractiveUtils
@@ -63,10 +63,12 @@ function repl_worker_script(; sentinel::Vector{UInt8}, startup::String)::String
             error("repl had a short read. Expected \$(n_to_read) got \$(length(code))")
         end
         ## EVAL and PRINT##
+        local threw = false
         try
             @isdefined(Revise) && Revise.revise(;throw=true)
             invokelatest(show, stdout,  MIME"text/plain"(), include_string(Main, String(code)))
         catch e
+            threw = true
             try
                 print(stdout, "\\nERROR: ")
                 invokelatest(showerror, stdout, e)
@@ -83,7 +85,8 @@ function repl_worker_script(; sentinel::Vector{UInt8}, startup::String)::String
                 println(stdout, "\\nERROR PRINTING ERROR")
             end
         end
-        write(stdout, $(sentinel))
+        write(stdout, threw ? $(error_sentinel) : $(sentinel))
+        write(stderr, $(sentinel))
         flush(stdout)
         flush(stderr)
         ## LOOP ##
@@ -96,7 +99,8 @@ mutable struct JuliaSession
     use_revise::Bool
     project_path::Union{String, Nothing}
     worker_env::Dict{String, String}
-    sentinel::Vector{UInt8}
+    sentinel::Vector{UInt8} # The worker prints this to stdout and stderr after running code
+    error_sentinel::Vector{UInt8} # The worker prints this to stdout instead if the code threw an error
     working::Bool
     fresh::Bool
     worker_in::Pipe
@@ -115,7 +119,9 @@ function JuliaSession(;
         worker_env::Dict{String, String}=Dict{String, String}(),
         display_lines = 150
     )
-    sentinel = [codeunits("\n__JULIA-MCP-SENTINEL__"); rand(RandomDevice(), UInt8('A'):UInt8('Z'), 32); UInt8('\n');]
+    random_letters = rand(RandomDevice(), UInt8('A'):UInt8('Z'), 32)
+    sentinel = [codeunits("\n__JULIA-MCP-SENTINEL__"); random_letters; UInt8('\n');]
+    error_sentinel = [codeunits("\n__JULIA-MCP-ERROR-SENTINEL__"); random_letters; UInt8('\n');]
     worker_env = let
         d = merge(
             copy(ENV),
@@ -137,6 +143,7 @@ function JuliaSession(;
         project_path,
         worker_env,
         sentinel,
+        error_sentinel,
         false,
         true,
         Pipe(),
@@ -149,54 +156,169 @@ function JuliaSession(;
     )
 end
 
-# This will leak on errors, instead of crashing the server.
-function clean_up_session!(x::JuliaSession)
+# The workers that haven't been cleaned up yet, so that they can be killed if the server exits
+# early. The values are from `open_pidfd`, and are only used while holding the lock, so that
+# they can't be closed and reused at the same time.
+const WORKERS = Dict{Base.Process, Cint}()
+const WORKERS_LOCK = ReentrantLock()
+
+# From the Linux headers. The syscall numbers are the same on all architectures Julia supports.
+const SYS_PIDFD_SEND_SIGNAL = Clong(424)
+const SYS_PIDFD_OPEN = Clong(434)
+const PIDFD_SIGNAL_PROCESS_GROUP = Cuint(4)
+
+# Returns 0, or the error number
+function signal_pidfd_group(pidfd::Cint, signum::Integer)::Cint
+    r = @ccall syscall(SYS_PIDFD_SEND_SIGNAL::Clong; pidfd::Cint, signum::Cint, C_NULL::Ptr{Cvoid}, PIDFD_SIGNAL_PROCESS_GROUP::Cuint)::Clong
+    r == -1 ? Cint(Libc.errno()) : Cint(0)
+end
+
+close_pidfd(pidfd::Cint) = (@ccall close(pidfd::Cint)::Cint; nothing)
+
+"""
+    open_pidfd(worker::Base.Process)::Cint
+
+Return a pidfd that can be used to signal the worker's process group, or -1 if the worker has
+exited or the system doesn't support this. It needs Linux 6.9 or later.
+
+A pid or process group id can be reused by an unrelated process as soon as the old one is gone.
+A pidfd always refers to the original process, even after the process has exited.
+"""
+function open_pidfd(worker::Base.Process)::Cint
+    Sys.islinux() || return Cint(-1)
+    pidfd = Cint(-1)
     try
-        close(x.worker_in)
-    catch
+        pid = getpid(worker)
+        pidfd = Cint(@ccall syscall(SYS_PIDFD_OPEN::Clong; pid::Cint, 0::Cuint)::Clong)
+        # This throws if the worker has exited. Otherwise the pid was never freed, so the
+        # pidfd is for the right process.
+        getpid(worker)
+        # Signal 0 only checks if the signal could be sent.
+        signal_pidfd_group(pidfd, 0) == 0 && return pidfd
+    catch e
+        e isa Base.IOError || rethrow()
+    end
+    pidfd == -1 || close_pidfd(pidfd)
+    Cint(-1)
+end
+
+"""
+    signal_worker(worker::Base.Process, signum::Integer)
+
+Send a signal to a worker, but not to the programs it started. Does nothing if the worker has
+exited.
+
+Never use a pid for this, because that could hit an unrelated process. `kill(::Base.Process)`
+is safe because it holds the lock that libuv needs to reap the worker.
+"""
+function signal_worker(worker::Base.Process, signum::Integer)
+    try
+        kill(worker, signum)
+    catch e
+        # Windows denies access to a process that is already exiting.
+        (e isa Base.IOError && e.code == Base.UV_EACCES) || rethrow()
+    end
+    nothing
+end
+
+"""
+    signal_worker_group(worker::Base.Process, signum::Integer)
+
+Send a signal to a worker and the programs it started. The programs also get the signal if the
+worker has already exited.
+
+Programs that moved themselves to another process group are missed. If `open_pidfd` isn't
+supported, only the worker gets the signal.
+
+To let a worker clean up, use `signal_worker` and wait for it to exit first. Julia often aborts
+without running its `atexit` hooks if a program it is waiting for dies during a SIGTERM.
+"""
+function signal_worker_group(worker::Base.Process, signum::Integer)
+    @lock WORKERS_LOCK begin
+        pidfd = get(WORKERS, worker, Cint(-1))
+        pidfd != -1 && signal_pidfd_group(pidfd, signum) == 0 && return
+    end
+    signal_worker(worker, signum)
+end
+
+"""
+    is_stopped(worker::Base.Process)::Bool
+
+Return `true` if the worker has exited, and so have the programs that `signal_worker_group` can reach.
+"""
+function is_stopped(worker::Base.Process)::Bool
+    process_exited(worker) || return false
+    @lock WORKERS_LOCK begin
+        pidfd = get(WORKERS, worker, Cint(-1))
+        pidfd == -1 || signal_pidfd_group(pidfd, 0) == Libc.ESRCH
+    end
+end
+
+# Runs when the process exits, for example because of a SIGTERM.
+# This only sends the signal. After a SIGTERM, Julia runs this inside of a signal handler, so
+# anything that runs the event loop, like `sleep` or closing a pipe, can deadlock. Our ends of the
+# pipes are closed when the process is gone.
+function stop_all_workers()
+    @lock WORKERS_LOCK foreach(worker -> signal_worker_group(worker, Base.SIGTERM), keys(WORKERS))
+end
+
+"""
+    warn_on_error(f, action::String)
+
+Run `f()`. If it throws, log a warning that we failed to do the `action`, and carry on.
+"""
+function warn_on_error(f, action::String)::Nothing
+    try
+        f()
+    catch e
+        @warn "Failed to $(action)" exception=(e, catch_backtrace())
+    end
+    nothing
+end
+
+function stop_worker!(x::JuliaSession)
+    worker = x.worker
+    isnothing(worker) && return
+    # This gives the worker, and then the programs it started, a chance to clean up
+    signal_worker(worker, Base.SIGTERM)
+    timedwait(() -> process_exited(worker), 2.0; pollint=0.01)
+    signal_worker_group(worker, Base.SIGTERM)
+    if timedwait(() -> is_stopped(worker), 2.0; pollint=0.01) !== :ok
+        signal_worker_group(worker, Base.SIGKILL)
+    end
+    if timedwait(() -> process_exited(worker), 5.0; pollint=0.01) !== :ok
+        @warn "A worker is still running after it was killed"
+    end
+    @lock WORKERS_LOCK begin
+        pidfd = pop!(WORKERS, worker, Cint(-1))
+        pidfd == -1 || close_pidfd(pidfd)
+    end
+end
+
+# If a step fails, this logs a warning and leaks something, instead of crashing the server.
+function clean_up_session!(x::JuliaSession)
+    # Stop the worker first. Closing `worker_in` waits until everything is written or nobody
+    # can read it anymore.
+    warn_on_error(() -> stop_worker!(x), "stop a worker")
+    x.worker = nothing
+    worker_in = x.worker_in
+    closing = Threads.@spawn warn_on_error(() -> close(worker_in), "close a worker's stdin")
+    if timedwait(() -> istaskdone(closing), 2.0; pollint=0.001) !== :ok
+        @warn "A program started by a worker is still holding the worker's stdin open"
     end
     x.worker_in = Pipe()
-    try
-        in_writer = x.in_writer
-        !isnothing(in_writer) && close(in_writer.channel)
-    catch
-    end
+    in_writer = x.in_writer
+    isnothing(in_writer) || close(in_writer.channel)
     x.in_writer = nothing
-    try
-        close(x.worker_out)
-    catch
-    end
+    warn_on_error(() -> close(x.worker_out), "close a worker's stdout")
     x.worker_out = Pipe()
-    try
-        close(x.worker_err)
-    catch
-    end
+    warn_on_error(() -> close(x.worker_err), "close a worker's stderr")
     x.worker_err = Pipe()
-    try
-        close(x.event_channel)
-    catch
-    end
+    close(x.event_channel)
     x.event_channel = Channel{Pair{Symbol, Vector{UInt8}}}(6)
-    try
-        worker = x.worker
-        if !isnothing(worker) && !process_exited(worker)
-            for i in 1:2
-                kill(worker)
-                sleep(0.1)
-                process_exited(worker) && break
-            end
-            while !process_exited(worker)
-                kill(worker)
-                sleep(2.0)
-            end
-        end
-    catch
-    end
-    x.worker = nothing
-    try
-        temp_dir_to_cleanup = x.temp_dir_to_cleanup
-        !isnothing(temp_dir_to_cleanup) && rm(temp_dir_to_cleanup; force=true, recursive=true)
-    catch
+    temp_dir = x.temp_dir_to_cleanup
+    if !isnothing(temp_dir)
+        warn_on_error(() -> rm(temp_dir; force=true, recursive=true), "remove a temporary directory")
     end
     x.temp_dir_to_cleanup = nothing
     x.working = false
@@ -210,20 +332,30 @@ function reset_session!(x::JuliaSession)::JuliaSession
         clean_up_session!(x)
     end
     proj_path = x.project_path
-    pwd = if isnothing(proj_path)
+    project = if isnothing(proj_path)
         x.temp_dir_to_cleanup = mktempdir()
     else
         abspath(proj_path)
     end
-    script = repl_worker_script(;x.sentinel, startup=ifelse(x.use_revise,REVISE_STARTUP,""))
+    script = repl_worker_script(;x.sentinel, x.error_sentinel, startup=ifelse(x.use_revise,REVISE_STARTUP,""))
     try
+        # The worker has the same working directory as the server.
+        julia = setenv(Cmd([x.julia_cmd; "--project=$(project)"; "-e"; script]), x.worker_env)
         cmd = pipeline(
-            setenv(Cmd([x.julia_cmd..., "--project=$(pwd)", "-e", script]), x.worker_env; dir=pwd);
+            # `detach` puts the worker in its own process group. See `signal_worker_group`.
+            Sys.islinux() ? detach(julia) : julia;
             stdin = x.worker_in,
             stdout = x.worker_out,
             stderr = x.worker_err,
         )
-        x.worker = run(cmd; wait=false)
+        worker = run(cmd; wait=false)
+        x.worker = worker
+        @lock WORKERS_LOCK WORKERS[worker] = open_pidfd(worker)
+        # Close our copies of the worker's ends of the pipes. Otherwise, writing to a worker
+        # that has died would wait forever instead of failing.
+        close(x.worker_in.out)
+        close(x.worker_out.in)
+        close(x.worker_err.in)
         sleep(0.1)
         spawn_reader(:err, x.event_channel, x.worker_err)
         spawn_reader(:out, x.event_channel, x.worker_out)
@@ -260,34 +392,43 @@ function append_out!(x::LimitedOutput, data::Vector{UInt8})::LimitedOutput
     x
 end
 
-function out_endswith(x::LimitedOutput, data::Vector{UInt8})::Bool
-    n = length(data)
-    if x.n_missing > 0
-        length(x.last) ≥ n || return false
-    else
-        length(x.last) + length(x.start) ≥ n || return false
+# Collects the output of one eval from stdout or stderr, and looks for the sentinel after it.
+# Programs in the background can print right after the sentinel, so it can be anywhere in
+# the data. What they print is kept as part of the output.
+mutable struct EvalOutput
+    const output::LimitedOutput
+    const sentinels::Vector{Vector{UInt8}}
+    held::Vector{UInt8} # The end of the data so far, which could be the start of a sentinel
+    found::Int # The index of the sentinel that was found, or 0
+end
+EvalOutput(sentinels; out_limit) = EvalOutput(LimitedOutput(;out_limit), sentinels, UInt8[], 0)
+
+function append_out!(x::EvalOutput, data::Vector{UInt8})::EvalOutput
+    if x.found != 0
+        append_out!(x.output, data)
+        return x
     end
-    n_in_last = min(n, length(x.last))
-    @view(x.last[end-n_in_last+1:end]) == @view(data[end-n_in_last+1:end]) || return false
-    n_in_start = n - n_in_last
-    @view(x.start[end-n_in_start+1:end]) == @view(data[1:n_in_start]) || return false
-    true
+    data = [x.held; data]
+    for (i, sentinel) in enumerate(x.sentinels)
+        range = findfirst(sentinel, data)
+        isnothing(range) && continue
+        x.found = i
+        x.held = UInt8[]
+        append_out!(x.output, data[begin:first(range)-1])
+        append_out!(x.output, data[last(range)+1:end])
+        return x
+    end
+    n_held = min(length(data), maximum(length, x.sentinels) - 1)
+    x.held = data[end-n_held+1:end]
+    append_out!(x.output, data[begin:end-n_held])
+    x
 end
 
-# Used to remove the sentinel
-function drop_end!(x::LimitedOutput, n::Int)::LimitedOutput
-    @assert n ≤ length(x.start) + x.n_missing + length(x.last)
-    n_in_last = min(n, length(x.last))
-    n_in_missing = min(n-n_in_last, x.n_missing)
-    n_in_start = n-n_in_last-n_in_missing
-    for i in 1:n_in_last
-        pop!(x.last)
-    end
-    x.n_missing -= n_in_missing
-    for i in 1:n_in_start
-        pop!(x.start)
-    end
-    x
+# Returns the output when no more data is expected
+function finish!(x::EvalOutput)::LimitedOutput
+    append_out!(x.output, x.held)
+    x.held = UInt8[]
+    x.output
 end
 
 function nbytes(x::LimitedOutput)::Int64
@@ -314,6 +455,7 @@ struct EvalResults
     timed_out::Bool
     worker_died::Bool
     exitcode::Int64 # only valid if worker_died is true
+    threw::Bool # The code threw an error, but the worker is fine
 end
 
 # This is how the results get presented to the AI
@@ -357,7 +499,36 @@ function log_string(r::EvalResults)::String
     String(take!(io))
 end
 
-function eval_session!(x::JuliaSession, code::String, deadline::UInt64, out_limit::Int64)::EvalResults
+"""
+    take_event!(event_channel)
+
+Wait up to about 0.1 seconds for an event. Returns a `:timer` event if there was none.
+"""
+function take_event!(event_channel::Channel{Pair{Symbol, Vector{UInt8}}})
+    isready(event_channel) && return take!(event_channel)
+    timer = Timer(0.1) do t
+        try
+            put!(event_channel, :timer=>UInt8[])
+        catch
+        end
+        nothing
+    end
+    event = take!(event_channel)
+    close(timer)
+    event
+end
+
+"""
+    eval_session!(should_stop, x::JuliaSession, code::String, deadline::UInt64, out_limit::Int64)::EvalResults
+
+Run `code` in the session's worker. If the code runs past the `deadline`, or `should_stop()`
+becomes true, the worker is stopped and the session is cleaned up.
+
+To stop a worker, it gets a SIGTERM, so that it can clean up. When it has exited, the programs it
+started that are still running also get one. Everything that is still running 5 seconds after the
+first SIGTERM gets a SIGKILL.
+"""
+function eval_session!(should_stop, x::JuliaSession, code::String, deadline::UInt64, out_limit::Int64)::EvalResults
     @assert x.working
     @assert out_limit ≥ 256
     in_writer = x.in_writer
@@ -367,12 +538,16 @@ function eval_session!(x::JuliaSession, code::String, deadline::UInt64, out_limi
     @assert !in_writer.writing_flag[]
     time_left() = (deadline - time_ns())%Int64
     event_channel = x.event_channel
-    out = LimitedOutput(;out_limit)
-    err = LimitedOutput(;out_limit)
+    out = EvalOutput([x.sentinel, x.error_sentinel]; out_limit)
+    err = EvalOutput([x.sentinel]; out_limit)
     if time_left() > 0
         put!(in_writer.channel, collect(codeunits(code)))
     end
     timed_out = false
+    stopping = false
+    stopping_group = false
+    killed = false
+    kill_time = typemax(UInt64)
     out_eof = false
     err_eof = false
     function process_event(event)
@@ -395,60 +570,37 @@ function eval_session!(x::JuliaSession, code::String, deadline::UInt64, out_limi
         nothing
     end
     while true
-        if time_left() ≤ 0 && !timed_out
-            try
-                close(x.worker_in)
-            catch
+        if !stopping
+            timed_out = time_left() ≤ 0
+            if timed_out || should_stop() || process_exited(worker)
+                stopping = true
+                kill_time = time_ns() + 5*UInt64(10)^9
+                signal_worker(worker, Base.SIGTERM) # Hopefully the worker also prints a nice stack trace
             end
-            try
-                close(in_writer.channel)
-            catch
-            end
-            # Hopefully capture a nice stack trace, so don't close event_channel
-            timed_out = true
-            kill(worker)
-        elseif time_left() ≤ -Int64(10)^10 && !process_exited(worker)
-            close(x.worker_out.in)
-            close(x.worker_err.in)
-            kill(worker)
-            sleep(2.0)
+        elseif !killed && time_ns() ≥ kill_time
+            killed = true
+            signal_worker_group(worker, Base.SIGKILL)
+        elseif !stopping_group && process_exited(worker)
+            stopping_group = true
+            signal_worker_group(worker, Base.SIGTERM)
         end
-        if process_exited(worker)
-            # Drain stdout and stderr
-            close(x.worker_out.in)
-            close(x.worker_err.in)
-            while !out_eof || !err_eof
-                process_event(take!(event_channel))
+        if stopping && process_exited(worker) && (killed || is_stopped(worker))
+            # Drain stdout and stderr. Programs that couldn't be stopped can keep them open, so
+            # don't wait forever.
+            local drain_deadline = time_ns() + 2*UInt64(10)^9
+            while (!out_eof || !err_eof) && time_ns() < drain_deadline
+                process_event(take_event!(event_channel))
             end
-            exitcode = worker.exitcode
+            # Use the same exit code as a shell if the worker was killed by a signal.
+            exitcode = Base.process_signaled(worker) ? 128 + worker.termsignal : worker.exitcode
             clean_up_session!(x)
-            return EvalResults(out, err, timed_out, true, exitcode)
+            return EvalResults(finish!(out), finish!(err), timed_out, true, exitcode, false)
         end
-        if isready(event_channel)
-            process_event(take!(event_channel))
-        else
-            local timer = Timer(0.1) do t
-                try
-                    put!(event_channel, :timer=>UInt8[])
-                catch
-                end
-                nothing
-            end
-            next_event = take!(event_channel)
-            close(timer)
-            process_event(next_event)
-        end
-        if !in_writer.writing_flag[] && out_endswith(out, x.sentinel) && !timed_out
-            # success
-            # drop sentinel
-            drop_end!(out, length(x.sentinel))
-            return EvalResults(out, err, false, false, 0)
+        process_event(take_event!(event_channel))
+        if !in_writer.writing_flag[] && !stopping && out.found != 0 && err.found != 0
+            return EvalResults(finish!(out), finish!(err), false, false, 0, out.found == 2)
         end
     end
 end
-
-function gen_log_path(log_dir::String, env_path::String)
-    p = relpath(abspath(env_path), abspath(log_dir))
-    p_safe = replace(p, "/"=>"-s", "\\"=>"-b", ":"=>"-c", "-"=>"--" )
-    joinpath(log_dir, "env_$(p_safe)_$(Dates.format(Dates.now(), "yyyy-mm-dd_HH-MM-SS-sss")).log")
-end
+eval_session!(x::JuliaSession, code::String, deadline::UInt64, out_limit::Int64) =
+    eval_session!(Returns(false), x, code, deadline, out_limit)

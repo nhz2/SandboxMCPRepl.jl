@@ -4,7 +4,7 @@ This MCP server is for Julia developers who want their AI coding assistant to ha
 
 The simplest alternative is giving your AI assistant a shell tool to call `julia -e "..."`, but each call starts a fresh Julia process — you pay full startup and compilation cost every time, and nothing persists between calls. This server keeps a Julia session alive across calls, so variables, definitions, and loaded packages carry over naturally as a conversation progresses.
 
-The tool prompts and MCP interface design are based on [julia-mcp](https://github.com/aplavin/julia-mcp) by Alexander Plavin.
+The tool prompts and MCP interface design were originally based on [julia-mcp](https://github.com/aplavin/julia-mcp) by Alexander Plavin.
 
 Requires Julia ≥1.12 and bubblewrap (`bwrap`) for a sandbox.
 
@@ -12,9 +12,16 @@ Requires Julia ≥1.12 and bubblewrap (`bwrap`) for a sandbox.
 
 ## Tools
 
-- **julia_eval(code, env_path?, timeout?)** — execute Julia code in a persistent session. `env_path` sets the Julia project directory (omit for a temporary session). `timeout` defaults to 600s. If no `env_path` is specified the session is not persisted. The sandbox depot is temporary, so package downloads/precompile cache do not persist.
-- **julia_restart(env_path)** — stop the session for that `env_path`. A fresh session is created on the next `julia_eval` call.
-- **julia_list_sessions** — list active sessions and their status
+- **julia_create_session(name, env_path?, threads?, env_vars?)** — create a named session and return its name, which is `name` with a number added to make it unique, for example `fix-parser-1`. Julia starts on the first `julia_eval` call.
+  - `env_path` sets the Julia project directory (omit for a temporary environment). It doesn't change the working directory, which is always the root of the workspace at first.
+  - `threads` is the value of Julia's `--threads` option, for example `"4"` or `"auto"`.
+  - `env_vars` is an object of environment variables to set in the session.
+- **julia_eval(code, session, timeout?)** — execute Julia code in a session. `timeout` defaults to 600s. If a call times out or is cancelled, the Julia process is stopped and its state is lost. `code` can be at most 8 MiB.
+- **julia_restart(session)** — wait for earlier evals to finish, then stop the Julia process. The next eval starts a fresh process with the same options. To interrupt running code, cancel the eval or close the session.
+- **julia_close_session(session)** — stop running code, reject queued evals and restarts, and remove the session name.
+- **julia_list_sessions** — list sessions with their status and options.
+
+All agents using the same server, including subagents, share the sessions by name. In Claude Code, subagents use the same server as the main agent. In Codex, each subagent starts its own server, so they can't see each other's sessions. Different sessions run at the same time. Evals and restarts in the same session run one at a time, in the order they were sent. There is no limit on the number of sessions.
 
 ## Installation
 
@@ -29,7 +36,7 @@ GPU packages like CUDA.jl can work inside the sandbox: the launcher binds the NV
 /plugin install julia-repl@nhz2-plugins
 ```
 
-The sandbox creates `agent-depot` and `agent-logs` directories in the project directory; you may want to add them to `.gitignore`.
+The sandbox creates `agent-depot` (the Julia depot, with the precompile cache and the agent's scratch files) and `agent-logs` directories in the project directory; you may want to add them to `.gitignore`.
 
 The launcher can be configured with environment variables, for example via the `"env"` key of `~/.claude/settings.json` or a project's `.claude/settings.json`:
 
@@ -50,9 +57,9 @@ Start a new Codex thread after installing the plugin so the Julia MCP tools are 
 
 ```text
 --env=KEY=VALUE               Environment variable passed to worker sessions. Can be repeated.
---log-dir=PATH                Directory where logs of named-session inputs and outputs are saved. If empty or unset, no logs are saved. Temp sessions are never logged.
---out-limit=BYTES             About half the max bytes of output before truncation (default: 20,000).
---workspace=PATH              Input relative paths are relative to this directory.
+--log-dir=PATH                Directory where logs of named-session inputs and outputs are saved. If empty or unset, no logs are saved.
+--out-limit=BYTES             Max bytes to keep from the start and from the end of stdout, and of stderr (default: 10,000).
+--workspace=PATH              Working directory of the sessions. Input relative paths are relative to this directory.
 --version, -v                 Show version and exit.
 --help, -h                    Show this message and exit.
 ```
